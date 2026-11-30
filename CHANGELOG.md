@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.1] - 2026-11-30
+
+### Added
+
+- TabPFN v4 accepts `fit_mode="fit_with_cache"`. ([#477](https://github.com/PriorLabs/tabpfn-client/pull/477))
+
+
 ## [0.11.0] - 2026-11-27
 
 ### Breaking Changes
