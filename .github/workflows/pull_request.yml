@@ -4,6 +4,9 @@ on:
   pull_request:
   merge_group:
 
+permissions:
+  contents: read
+
 concurrency:
   group: pr-${{ github.ref }}
   cancel-in-progress: true
@@ -113,6 +116,7 @@ jobs:
     # required check reports as passing.
     if: always()
     runs-on: ubuntu-slim
+    permissions: {}
     steps:
       - name: Require every matrix job to pass
         env:
