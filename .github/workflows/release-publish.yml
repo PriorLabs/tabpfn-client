@@ -157,12 +157,16 @@ jobs:
       # Trusted publishing over OIDC. There is no API token to leak, and the
       # PyPI side is bound to this repository, this workflow file, and the
       # environment named above.
+      #
+      # No skip-existing: the tag is created only after PyPI, so a second run
+      # can start for the same version from a newer main. With skip-existing
+      # that run would verify the first run's files on TestPyPI and then
+      # upload different files to PyPI.
       - name: Publish to TestPyPI
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           repository-url: https://test.pypi.org/legacy/
           print-hash: true
-          skip-existing: true
 
   # Installing the release runs its dependencies' code, so this job holds no
   # token at all: no OIDC, no GITHUB_TOKEN, and no cache that a later job
