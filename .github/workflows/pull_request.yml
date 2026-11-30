@@ -9,10 +9,11 @@ on:
 permissions:
   contents: read
 
-# A new push to a PR replaces its run. Runs on main and in the merge queue
-# finish, so every commit there gets a result.
+# A new push to a PR replaces its run. On main and in the merge queue the
+# group is the commit, so runs never wait for or replace each other and every
+# commit gets a result.
 concurrency:
-  group: pr-${{ github.ref }}
+  group: tests-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
