@@ -668,6 +668,22 @@ class TestFailures:
         assert type(exc.value) is RuntimeError
         assert not isinstance(exc.value, (InvalidSeriesError, TimeSeriesJobFailedError))
 
+    @pytest.mark.parametrize(
+        "error",
+        [httpx.RemoteProtocolError("peer closed connection"), httpx.Response(200)],
+        ids=["cut_off", "empty"],
+    )
+    def test_a_cut_off_or_empty_poll_is_retried(self, router, clock, error):
+        router.post("/forecast/forecast").respond(200, json=_pending())
+        poll = router.post("/forecast/get_job_result")
+        poll.side_effect = [error, httpx.Response(200, json=_stored())]
+        router.get(f"{STORAGE}/result.parquet").respond(200, content=_result_parquet())
+
+        result = _forecast()
+
+        pd.testing.assert_frame_equal(result.forecast, _result_frame())
+        assert poll.call_count == 2
+
     def test_an_unknown_job_raises_at_once(self, router, clock):
         router.post("/forecast/forecast").respond(200, json=_pending())
         poll = router.post("/forecast/get_job_result").respond(

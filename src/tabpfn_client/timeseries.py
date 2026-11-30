@@ -37,6 +37,7 @@ from tabpfn_client.client import (
 from tabpfn_client.config import init
 from tabpfn_client.errors import (
     CappedRetryableServerError,
+    EmptyResponseError,
     InvalidSeriesError,
     RetryableServerError,
     TimeSeriesInputParseError,
@@ -598,8 +599,9 @@ def _wait_for_job(job: _JobPending) -> _JobResult:
     the hint of the answer before it.
 
     Poll errors are classified as for a prediction: 408, 502, 503, 504 and network
-    errors are retried until the poll timeout; 429, 500 and a malformed body up to
-    3 times in a row; anything else, such as an unknown job (404), raises at once.
+    errors are retried until the poll timeout; 429, 500, an empty or malformed body
+    and a response cut off mid-body up to 3 times in a row; anything else, such as
+    an unknown job (404), raises at once.
     """
     resp = ServiceClient._poll_until_done(
         lambda: _get_job_result(job.job_id),
@@ -610,7 +612,7 @@ def _wait_for_job(job: _JobPending) -> _JobResult:
             httpx.TimeoutException,
             RetryableServerError,
         ),
-        capped_errors=(CappedRetryableServerError,),
+        capped_errors=(CappedRetryableServerError, httpx.RemoteProtocolError),
         first_poll_delay_secs=job.retry_in_secs,
     )
     return resp.root
@@ -628,5 +630,7 @@ def _get_job_result(job_id: UUID) -> _JobResultResponse:
         return ServiceClient._validate_response(
             res, "get_job_result", success_model=_JobResultResponse
         )
+    except EmptyResponseError as exc:
+        raise CappedRetryableServerError(str(exc)) from exc
     except ValidationError as exc:
         raise _malformed_poll_body("get_job_result", exc) from exc
