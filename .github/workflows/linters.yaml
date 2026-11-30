@@ -2,17 +2,23 @@ name: linters
 
 on:
   pull_request:
+  merge_group:
 
 permissions:
   contents: read
 
+# head_ref is empty in the merge queue, so every queue run would share one
+# group and cancel the others.
 concurrency:
-  group: linters-${{ github.head_ref }}
+  group: linters-${{ github.head_ref || github.ref }}
   cancel-in-progress: true
 
 jobs:
   linters:
     name: Trunk
+    # The Trunk action checks nothing on a merge queue event. The job is
+    # skipped there, which reports the required check as passing.
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

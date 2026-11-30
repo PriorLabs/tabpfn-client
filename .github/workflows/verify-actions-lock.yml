@@ -3,6 +3,7 @@
 name: verify-actions-lock
 on:
   pull_request:
+  merge_group:
   push:
     branches: [main]
 permissions:
