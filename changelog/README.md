@@ -1,9 +1,9 @@
 # Changelog Fragments
 
 This directory holds changelog "fragments" — small files describing the
-user-visible change in each PR. At release time the `release-create-pr.yml`
-workflow runs `towncrier build`, which assembles the fragments into
-`CHANGELOG.md` and deletes them from here.
+user-visible change in each PR. At release time `towncrier build` assembles the
+fragments into `CHANGELOG.md` and deletes them from here. See
+[RELEASING.md](../RELEASING.md).
 
 ## How to add an entry
 
