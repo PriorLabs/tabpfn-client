@@ -2,6 +2,10 @@ name: In pull request
 
 on:
   pull_request:
+  merge_group:
+
+permissions:
+  contents: read
 
 concurrency:
   group: pr-${{ github.ref }}
@@ -102,3 +106,23 @@ jobs:
       - name: Run Tests
         run: |
           pytest
+
+  # The one check name that the ruleset on main requires. The names of the
+  # matrix jobs change when the matrix does.
+  tests:
+    name: Tests
+    needs: test_compatibility
+    # Without always(), a failed matrix job skips this job, and a skipped
+    # required check reports as passing.
+    if: always()
+    runs-on: ubuntu-slim
+    permissions: {}
+    steps:
+      - name: Require every matrix job to pass
+        env:
+          RESULT: ${{ needs.test_compatibility.result }}
+        run: |
+          if [ "$RESULT" != "success" ]; then
+            echo "Test Package Compatibility finished with: $RESULT"
+            exit 1
+          fi
