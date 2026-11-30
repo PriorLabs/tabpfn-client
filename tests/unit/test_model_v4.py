@@ -36,7 +36,6 @@ def _data(estimator_cls):
     [
         ({"thinking_mode": True}, "thinking mode"),
         ({"thinking_effort": "low"}, "thinking mode"),
-        ({"fit_mode": "fit_with_cache"}, "fit_with_cache"),
     ],
 )
 def test_v4_rejects_unsupported_options_before_upload(estimator_cls, options, match):
@@ -59,9 +58,12 @@ def test_v4_fits_with_the_v4_alias(estimator_cls):
 
 
 @pytest.mark.parametrize("estimator_cls", ESTIMATORS)
-def test_fit_with_cache_stays_allowed_for_other_versions(estimator_cls):
-    model = estimator_cls.create_default_for_version(
-        ModelVersion.V3_5, fit_mode="fit_with_cache"
-    )
-    with patch.object(InferenceClient, "fit_with_result", return_value=_DUMMY_FIT):
+@pytest.mark.parametrize("version", [ModelVersion.V4, ModelVersion.V3_5])
+def test_fit_with_cache_reaches_the_fit_request(estimator_cls, version):
+    model = estimator_cls.create_default_for_version(version, fit_mode="fit_with_cache")
+    with patch.object(
+        InferenceClient, "fit_with_result", return_value=_DUMMY_FIT
+    ) as mock_fit:
         model.fit(*_data(estimator_cls))
+    tabpfn_config = mock_fit.call_args.kwargs["task_config"].tabpfn_config
+    assert tabpfn_config.fit_mode == "fit_with_cache"

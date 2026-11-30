@@ -1165,9 +1165,7 @@ class TabPFNClassifier(
 
         # NOTE: Always resolve, do not re-assign to self.thinking_mode, user could change effort.
         thinking_mode = _resolve_thinking_mode(self.thinking_mode, self.thinking_effort)
-        _validate_model_options(
-            tabpfn_config.model_path, fit_mode=self.fit_mode, thinking=thinking_mode
-        )
+        _validate_model_options(tabpfn_config.model_path, thinking=thinking_mode)
         validate_train_set(
             X, y, model_path=tabpfn_config.model_path, thinking=thinking_mode
         )
@@ -2089,9 +2087,7 @@ class TabPFNRegressor(
         tabpfn_config = self._get_tabpfn_config()
 
         thinking_mode = _resolve_thinking_mode(self.thinking_mode, self.thinking_effort)
-        _validate_model_options(
-            tabpfn_config.model_path, fit_mode=self.fit_mode, thinking=thinking_mode
-        )
+        _validate_model_options(tabpfn_config.model_path, thinking=thinking_mode)
         validate_train_set(
             X, y, model_path=tabpfn_config.model_path, thinking=thinking_mode
         )
@@ -3054,19 +3050,15 @@ def _is_v4(model_path: str | None) -> bool:
     return model_version_from_path(model_path, ()) == ModelVersion.V4
 
 
-def _validate_model_options(
-    model_path: str | None, *, fit_mode: str | None, thinking: bool
-) -> None:
+def _validate_model_options(model_path: str | None, *, thinking: bool) -> None:
     """Reject options the chosen model does not support, before the upload.
 
     Args:
         model_path: The model the fit runs with.
-        fit_mode: The estimator's `fit_mode`.
         thinking: Whether the fit runs in thinking mode.
 
     Raises:
-        ValueError: If a TabPFN v4 model is combined with thinking mode or
-            `fit_mode="fit_with_cache"`.
+        ValueError: If a TabPFN v4 model is combined with thinking mode.
     """
     if not _is_v4(model_path):
         return
@@ -3074,11 +3066,6 @@ def _validate_model_options(
         raise ValueError(
             "TabPFN v4 does not support thinking mode yet. Disable thinking mode, "
             "or use another model version."
-        )
-    if fit_mode == "fit_with_cache":
-        raise ValueError(
-            'TabPFN v4 does not support fit_mode="fit_with_cache" yet. Use '
-            'fit_mode="fit_preprocessors", or another model version.'
         )
 
 
