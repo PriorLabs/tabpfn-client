@@ -16,7 +16,7 @@ import pickle
 from collections.abc import Iterator
 from email.parser import BytesParser
 from email.policy import default as default_policy
-from typing import Any
+from typing import Any, cast
 from unittest.mock import patch
 from urllib.parse import parse_qs
 from uuid import UUID
@@ -50,22 +50,21 @@ STORAGE = f"{MockTabPFNServer().base_url}/signed"
 
 
 def _limits(**overrides: Any) -> ForecastLimits:
-    return ForecastLimits(
-        **{
-            "max_horizon": 64,
-            "max_inline_table_bytes": 1_000_000,
-            "max_items": 100,
-            "max_rows": 10_000,
-            "quantiles": GRID,
-            "max_targets": 2,
-            "max_cells": 30_000,
-            "max_output_rows": 10_000,
-            "max_file_bytes": 1_000_000,
-            "max_decoded_bytes": 4_000_000,
-            "max_covariates": 3,
-            **overrides,
-        }
-    )
+    fields: dict[str, Any] = {
+        "max_horizon": 64,
+        "max_inline_table_bytes": 1_000_000,
+        "max_items": 100,
+        "max_rows": 10_000,
+        "quantiles": GRID,
+        "max_targets": 2,
+        "max_cells": 30_000,
+        "max_output_rows": 10_000,
+        "max_file_bytes": 1_000_000,
+        "max_decoded_bytes": 4_000_000,
+        "max_covariates": 3,
+        **overrides,
+    }
+    return ForecastLimits(**fields)
 
 
 def _settings(**limits: Any) -> GetSettingsResponse:
@@ -89,7 +88,7 @@ def _covariate_series() -> pd.DataFrame:
     return df.assign(
         price=df["y"] * 2,
         promo=df["y"] % 2,
-        region=df["item_id"].map({"i0": "a", "i1": "b"}),
+        region=df["item_id"].replace({"i0": "a", "i1": "b"}),
     )
 
 
@@ -225,8 +224,8 @@ def _form(request: httpx.Request) -> dict[str, bytes]:
         f"Content-Type: {content_type}\r\n\r\n".encode() + request.content
     )
     return {
-        part.get_param("name", header="content-disposition"): part.get_payload(
-            decode=True
+        str(part.get_param("name", header="content-disposition")): cast(
+            bytes, part.get_payload(decode=True)
         )
         for part in message.iter_parts()
     }
@@ -540,7 +539,7 @@ class TestSyncForecast:
         result = _forecast()
 
         pd.testing.assert_frame_equal(result.forecast, _result_frame())
-        assert result.metadata == ForecastMetadata(**METADATA)
+        assert result.metadata == ForecastMetadata.model_validate(METADATA)
         assert [json.loads(c.request.content) for c in poll.calls] == [
             {"job_id": str(JOB_ID)}
         ] * 4
