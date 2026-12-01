@@ -280,16 +280,6 @@ class TestCachedFit:
         assert _sizes(requests) == [CACHED_FIT_MAX_TEST_ROWS + 1]
 
 
-def test_byte_limit_splits():
-    # 2 float64 columns and, for rows gathered into a request, an 8-byte index.
-    _use(_settings(max_size_bytes=pd.RangeIndex(0).memory_usage() + 4 * 24))
-    with _serving(lambda ids: ids) as requests:
-        preds = _fitted(TabPFNClassifier).predict(_X(10))
-
-    assert _sizes(requests) == [4, 4, 2]
-    np.testing.assert_array_equal(preds, np.arange(10))
-
-
 def test_categorical_group_column_with_unused_categories():
     _use(_settings(test_set_max_rows=4))
     X = _grouped_X()
@@ -359,57 +349,6 @@ class TestRowsPerCall:
         _use(_settings(test_set_max_rows_w_full_regression_output=7))
         assert self._rows_per_call(_X(500), output_type="full") == 7
         assert self._rows_per_call(_X(500), output_type="mean") != 7
-
-    def test_full_output_cap_scales_with_the_quantiles(self):
-        # 3 + 9 + 5000 values per row by default; 3 + 999 + 5000 with 999 quantiles.
-        _use(_settings(test_set_max_rows_w_full_regression_output=6002))
-        X = _X(10_000)
-        assert self._rows_per_call(X, output_type="full") == 6002
-        assert self._rows_per_call(X, output_type="full", quantiles=[0.5] * 9) == 6002
-        assert self._rows_per_call(X, output_type="full", quantiles=[0.5]) == 6011
-        assert self._rows_per_call(X, output_type="full", quantiles=[0.5] * 999) == 5012
-        assert self._rows_per_call(X, output_type="main", quantiles=[0.5] * 999) > 6002
-
-    @pytest.mark.parametrize(
-        "subsample, rows",
-        [
-            (None, 20),
-            (10, 100),
-            (100, 20),
-            (0.5, 1000 // 26),
-            ([list(range(10)), list(range(20))], 50),
-        ],
-    )
-    def test_row_pairs_budget_counts_the_subsampled_context(
-        self, subsample: Any, rows: int
-    ):
-        _use(_settings(predict_row_pairs_budget=1_000))
-        inference_config = (
-            None if subsample is None else {"SUBSAMPLE_SAMPLES": subsample}
-        )
-        assert (
-            self._rows_per_call(
-                _X(500), train_rows=50, inference_config=inference_config
-            )
-            == rows
-        )
-
-    def test_byte_limit_counts_the_columns(self):
-        X = pd.DataFrame({"id": np.arange(100.0), "s": ["x" * 100] * 100})
-        bytes_per_row = X.memory_usage(deep=True, index=False).sum() / 100 + 8
-        _use(
-            _settings(
-                max_size_bytes=int(
-                    pd.RangeIndex(0).memory_usage() + 7.5 * bytes_per_row
-                )
-            )
-        )
-        assert self._rows_per_call(X) == 7
-
-    def test_a_row_over_the_byte_limit_raises(self):
-        _use(_settings(max_size_bytes=pd.RangeIndex(0).memory_usage() + 10))
-        with pytest.raises(ValueError, match="one row takes more memory"):
-            self._rows_per_call(_X(5))
 
     def test_is_none_without_limits(self):
         with patch.object(ServiceClient, "get_settings", return_value=None):

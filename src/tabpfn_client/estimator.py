@@ -110,13 +110,6 @@ FALLBACK_PREDICT_ROW_PAIRS_BUDGET = 250_000 * 1_000_000
 # Most test rows the API predicts in one request against a cached fit.
 CACHED_FIT_MAX_TEST_ROWS = 10_000
 
-# The server bounds `full` regression output by its values per row: mean,
-# median, mode, the quantiles and one logit per bucket.
-# `test_set_max_rows_w_full_regression_output` is the row cap for the default
-# quantiles.
-_FULL_OUTPUT_BUCKETS = 5000
-_DEFAULT_QUANTILES_COUNT = 9
-
 # The outputs each estimator predicts. The server accepts more, and would bill a
 # background prediction whose output the estimator cannot return.
 ClassifierOutputLiteral = Literal["preds", "probas"]
@@ -1747,7 +1740,6 @@ class TabPFNClassifier(
             train_rows=self._n_train_rows,
             split=True,
             inference_config=tabpfn_config.inference_config,
-            quantiles=getattr(predict_params, "quantiles", None),
             cached_fit=self.fit_mode == "fit_with_cache"
             and not _resolve_thinking_mode(self.thinking_mode, self.thinking_effort),
         )
@@ -2681,7 +2673,6 @@ class TabPFNRegressor(
             train_rows=self._n_train_rows,
             split=True,
             inference_config=tabpfn_config.inference_config,
-            quantiles=getattr(predict_params, "quantiles", None),
             cached_fit=self.fit_mode == "fit_with_cache"
             and not _resolve_thinking_mode(self.thinking_mode, self.thinking_effort),
         )
@@ -2853,26 +2844,6 @@ def _limit_for_model_path(model_path: str | None) -> ModelLimit | None:
     return model_limit_from_version(model_version, api_settings.model_limits)
 
 
-def _context_rows(train_rows: int, inference_config: dict[str, Any] | None) -> int:
-    """Training rows in the largest context the server predicts with.
-
-    `SUBSAMPLE_SAMPLES` is a row count, a fraction of the training rows, or
-    lists of row indices, of which the longest bounds the context.
-    """
-    subsample = (inference_config or {}).get("SUBSAMPLE_SAMPLES")
-    if isinstance(subsample, bool) or subsample is None:
-        return train_rows
-    if isinstance(subsample, int) and subsample >= 1:
-        return min(subsample, train_rows)
-    if isinstance(subsample, float) and 0 < subsample < 1:
-        return int(subsample * train_rows) + 1
-    if isinstance(subsample, list) and subsample:
-        if all(isinstance(context, list | tuple | np.ndarray) for context in subsample):
-            return max(len(context) for context in subsample)
-    # The server rejects any other value; the training rows bound what it allows.
-    return train_rows
-
-
 def _test_row_limit(
     limit: ModelLimit,
     train_rows: int | None,
@@ -2880,61 +2851,31 @@ def _test_row_limit(
 ) -> int:
     """Most test rows one predict call accepts, before the cell and byte limits."""
     max_rows = limit.test_set_max_rows
-    if train_rows:
-        context_rows = max(1, _context_rows(train_rows, inference_config))
-        max_rows = min(max_rows, limit.predict_row_pairs_budget // context_rows)
+    subsample = (inference_config or {}).get("SUBSAMPLE_SAMPLES")
+    # The server validates context-dependent limits for subsampled requests.
+    if train_rows and subsample is None:
+        max_rows = min(max_rows, limit.predict_row_pairs_budget // train_rows)
     return max_rows
-
-
-def _full_output_row_limit(limit: ModelLimit, quantiles: list[float] | None) -> int:
-    """Most test rows one call returns `full` regression output for."""
-    default_values = 3 + _DEFAULT_QUANTILES_COUNT + _FULL_OUTPUT_BUCKETS
-    n_quantiles = len(quantiles) if quantiles else _DEFAULT_QUANTILES_COUNT
-    values = 3 + n_quantiles + _FULL_OUTPUT_BUCKETS
-    return limit.test_set_max_rows_w_full_regression_output * default_values // values
-
-
-def _test_bytes_per_row(X: Any) -> float:
-    """In-memory bytes per test row, as the size check of a request counts them.
-
-    A request may hold rows gathered from across `X`, whose index then takes
-    8 bytes a row.
-    """
-    if isinstance(X, np.ndarray) and X.dtype != object:
-        return X.dtype.itemsize * (X.shape[1] if X.ndim > 1 else 1) + 8
-    df = X if isinstance(X, pd.DataFrame) else pd.DataFrame(np.asarray(X))
-    n_rows = max(len(df), 1)
-    index_bytes = (
-        0 if isinstance(df.index, pd.RangeIndex) else df.index.memory_usage(deep=True)
-    )
-    return df.memory_usage(deep=True, index=False).sum() / n_rows + max(
-        8.0, index_bytes / n_rows
-    )
 
 
 def _rows_per_call(
     limit: ModelLimit,
-    X: Any,
+    n_cols: int,
     output_type: str | None,
     train_rows: int | None,
     inference_config: dict[str, Any] | None,
     *,
-    quantiles: list[float] | None = None,
     cached_fit: bool = False,
-    max_bytes: int | None = None,
 ) -> int:
-    """Most test rows one predict call accepts under the row, cell and byte limits."""
+    """Most test rows one predict call accepts under the row and cell limits."""
     max_rows = min(
         _test_row_limit(limit, train_rows, inference_config),
-        limit.test_set_max_cells // max(X.shape[1], 1),
+        limit.test_set_max_cells // max(n_cols, 1),
     )
     if output_type == "full":
-        max_rows = min(max_rows, _full_output_row_limit(limit, quantiles))
+        max_rows = min(max_rows, limit.test_set_max_rows_w_full_regression_output)
     if cached_fit:
         max_rows = min(max_rows, CACHED_FIT_MAX_TEST_ROWS)
-    if max_bytes is not None and X.shape[0] > 0:
-        available = max_bytes - pd.RangeIndex(0).memory_usage()
-        max_rows = min(max_rows, int(available // _test_bytes_per_row(X)))
     return max_rows
 
 
@@ -2947,7 +2888,6 @@ def validate_test_set(
     inference_config: dict[str, Any] | None = None,
     *,
     split: bool = False,
-    quantiles: list[float] | None = None,
     cached_fit: bool = False,
 ) -> int | None:
     """Check the integrity of the test data.
@@ -2964,10 +2904,8 @@ def validate_test_set(
             Ignored when `split` is set, since `split` lifts that cap too.
         inference_config: The estimator's inference config.
         split: Whether the caller splits `X` across calls of at most the
-            returned number of rows, so that the row, cell and byte limits
-            only bound one call.
-        quantiles: The requested quantiles, which set how many rows of `full`
-            regression output one call returns.
+            returned number of rows, so that the row and cell limits only
+            bound one call.
         cached_fit: Whether the model was fit with `fit_mode="fit_with_cache"`,
             whose predictions take fewer rows per call.
 
@@ -2993,16 +2931,13 @@ def validate_test_set(
         return None
 
     n_rows, n_cols = X.shape[0], X.shape[1]
-    api_settings = ServiceClient.get_settings()
     rows_per_call = _rows_per_call(
         limit,
-        X,
+        n_cols,
         output_type,
         train_rows,
         inference_config,
-        quantiles=quantiles,
         cached_fit=cached_fit,
-        max_bytes=api_settings.dataset_max_size_bytes if api_settings else None,
     )
     if split:
         if n_cols > limit.max_cols:
@@ -3012,7 +2947,7 @@ def validate_test_set(
         if rows_per_call < 1:
             raise ValueError(
                 "Not even one test row fits in a predict call: "
-                f"{_unsplittable_reason(limit, X, train_rows, inference_config)}"
+                f"{_unsplittable_reason(limit, n_cols, train_rows, inference_config)}"
             )
         return rows_per_call
 
@@ -3033,10 +2968,9 @@ def validate_test_set(
             "Split the test set across multiple calls to reduce the number of cells."
         )
     if output_type == "full" and not split_full_output:
-        max_full_rows = _full_output_row_limit(limit, quantiles)
-        if n_rows > max_full_rows:
+        if n_rows > limit.test_set_max_rows_w_full_regression_output:
             raise ValueError(
-                f"The number of test rows ({n_rows}) exceeds the maximum of {max_full_rows} "
+                f"The number of test rows ({n_rows}) exceeds the maximum of {limit.test_set_max_rows_w_full_regression_output} "
                 "for full regression output."
             )
     return rows_per_call
@@ -3044,12 +2978,11 @@ def validate_test_set(
 
 def _unsplittable_reason(
     limit: ModelLimit,
-    X: Any,
+    n_cols: int,
     train_rows: int | None,
     inference_config: dict[str, Any] | None,
 ) -> str:
     """Which limit leaves no room for a single test row in a predict call."""
-    n_cols = X.shape[1]
     if _test_row_limit(limit, train_rows, inference_config) < 1:
         return (
             f"the {train_rows} rows of the fitted training set exceed the "
@@ -3060,14 +2993,6 @@ def _unsplittable_reason(
         return (
             f"one row has {n_cols} cells, more than the maximum of "
             f"{limit.test_set_max_cells}."
-        )
-    api_settings = ServiceClient.get_settings()
-    if api_settings is not None and _test_bytes_per_row(X) > (
-        api_settings.dataset_max_size_bytes
-    ):
-        return (
-            "one row takes more memory than the server's limit of "
-            f"{api_settings.dataset_max_size_bytes} bytes per request."
         )
     return "the server allows no test rows for this output type."
 
