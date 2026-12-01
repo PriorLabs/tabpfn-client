@@ -6,6 +6,7 @@ training x test row pairs (`predict_row_pairs_budget`) and the test cells
 """
 
 import time
+import warnings
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from typing import Any
@@ -19,6 +20,7 @@ import pytest
 from tabpfn_client import config
 from tabpfn_client.client import GetSettingsResponse, PredictionResult, ServiceClient
 from tabpfn_client.estimator import (
+    CACHED_FIT_MAX_TEST_ROWS,
     TabPFNClassifier,
     TabPFNRegressor,
     validate_test_set,
@@ -29,8 +31,8 @@ from tests.unit.test_tabpfn_classifier import _api_settings_payload
 N_TRAIN_ROWS = 10
 
 
-def _settings(**limits: int) -> GetSettingsResponse:
-    payload = _api_settings_payload()
+def _settings(max_size_bytes: int = 100_000_000, **limits: int) -> GetSettingsResponse:
+    payload = _api_settings_payload(max_size_bytes=max_size_bytes)
     for limit in [payload["max_model_limit"], *payload["model_limits"].values()]:
         limit.update(limits)
     return GetSettingsResponse.model_validate(payload)
@@ -249,13 +251,59 @@ def test_thinking_mode_splits():
     np.testing.assert_array_equal(preds, np.arange(9))
 
 
-def test_fit_with_cache_splits():
-    _use(_settings(test_set_max_rows=4))
-    with _serving(lambda ids: ids) as requests:
-        preds = _fitted(TabPFNClassifier, fit_mode="fit_with_cache").predict(_X(9))
+class TestCachedFit:
+    def test_caps_each_request_at_the_cached_predict_limit(self):
+        _use(_settings())
+        with _serving(lambda ids: ids) as requests:
+            preds = _fitted(TabPFNClassifier, fit_mode="fit_with_cache").predict(
+                _X(50_000)
+            )
 
-    assert _sizes(requests) == [4, 4, 1]
-    np.testing.assert_array_equal(preds, np.arange(9))
+        assert len(requests) >= 5
+        assert all(size <= CACHED_FIT_MAX_TEST_ROWS for size in _sizes(requests))
+        np.testing.assert_array_equal(preds, np.arange(50_000))
+
+    def test_a_tighter_server_limit_still_applies(self):
+        _use(_settings(test_set_max_rows=4))
+        with _serving(lambda ids: ids) as requests:
+            _fitted(TabPFNRegressor, fit_mode="fit_with_cache").predict(_X(9))
+
+        assert _sizes(requests) == [4, 4, 1]
+
+    def test_does_not_cap_a_thinking_fit(self):
+        _use(_settings())
+        with _serving(lambda ids: ids) as requests:
+            _fitted(
+                TabPFNRegressor, fit_mode="fit_with_cache", thinking_mode=True
+            ).predict(_X(CACHED_FIT_MAX_TEST_ROWS + 1))
+
+        assert _sizes(requests) == [CACHED_FIT_MAX_TEST_ROWS + 1]
+
+
+def test_byte_limit_splits():
+    # 2 float64 columns and, for rows gathered into a request, an 8-byte index.
+    _use(_settings(max_size_bytes=pd.RangeIndex(0).memory_usage() + 4 * 24))
+    with _serving(lambda ids: ids) as requests:
+        preds = _fitted(TabPFNClassifier).predict(_X(10))
+
+    assert _sizes(requests) == [4, 4, 2]
+    np.testing.assert_array_equal(preds, np.arange(10))
+
+
+def test_categorical_group_column_with_unused_categories():
+    _use(_settings(test_set_max_rows=4))
+    X = _grouped_X()
+    X["g"] = pd.Categorical(X["g"], categories=["z", "a", "b", "c", "d", "y"])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", FutureWarning)
+        with _serving(lambda ids: ids) as requests:
+            preds = _fitted(TabPFNRegressor, group_col="g").predict(X)
+
+    assert len(requests) > 1
+    groups_per_request = [set(X["g"].iloc[r["ids"].astype(int)]) for r in requests]
+    for group in X["g"].unique():
+        assert sum(group in g for g in groups_per_request) == 1
+    np.testing.assert_array_equal(preds, np.arange(8))
 
 
 class TestUnsplittable:
@@ -311,6 +359,57 @@ class TestRowsPerCall:
         _use(_settings(test_set_max_rows_w_full_regression_output=7))
         assert self._rows_per_call(_X(500), output_type="full") == 7
         assert self._rows_per_call(_X(500), output_type="mean") != 7
+
+    def test_full_output_cap_scales_with_the_quantiles(self):
+        # 3 + 9 + 5000 values per row by default; 3 + 999 + 5000 with 999 quantiles.
+        _use(_settings(test_set_max_rows_w_full_regression_output=6002))
+        X = _X(10_000)
+        assert self._rows_per_call(X, output_type="full") == 6002
+        assert self._rows_per_call(X, output_type="full", quantiles=[0.5] * 9) == 6002
+        assert self._rows_per_call(X, output_type="full", quantiles=[0.5]) == 6011
+        assert self._rows_per_call(X, output_type="full", quantiles=[0.5] * 999) == 5012
+        assert self._rows_per_call(X, output_type="main", quantiles=[0.5] * 999) > 6002
+
+    @pytest.mark.parametrize(
+        "subsample, rows",
+        [
+            (None, 20),
+            (10, 100),
+            (100, 20),
+            (0.5, 1000 // 26),
+            ([list(range(10)), list(range(20))], 50),
+        ],
+    )
+    def test_row_pairs_budget_counts_the_subsampled_context(
+        self, subsample: Any, rows: int
+    ):
+        _use(_settings(predict_row_pairs_budget=1_000))
+        inference_config = (
+            None if subsample is None else {"SUBSAMPLE_SAMPLES": subsample}
+        )
+        assert (
+            self._rows_per_call(
+                _X(500), train_rows=50, inference_config=inference_config
+            )
+            == rows
+        )
+
+    def test_byte_limit_counts_the_columns(self):
+        X = pd.DataFrame({"id": np.arange(100.0), "s": ["x" * 100] * 100})
+        bytes_per_row = X.memory_usage(deep=True, index=False).sum() / 100 + 8
+        _use(
+            _settings(
+                max_size_bytes=int(
+                    pd.RangeIndex(0).memory_usage() + 7.5 * bytes_per_row
+                )
+            )
+        )
+        assert self._rows_per_call(X) == 7
+
+    def test_a_row_over_the_byte_limit_raises(self):
+        _use(_settings(max_size_bytes=pd.RangeIndex(0).memory_usage() + 10))
+        with pytest.raises(ValueError, match="one row takes more memory"):
+            self._rows_per_call(_X(5))
 
     def test_is_none_without_limits(self):
         with patch.object(ServiceClient, "get_settings", return_value=None):

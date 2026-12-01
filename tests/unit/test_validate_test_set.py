@@ -99,7 +99,7 @@ def test_no_limits_available_skips_validation():
 
 
 @pytest.mark.parametrize("config_type", [ClassifierTabPFNConfig, RegressorTabPFNConfig])
-def test_subsampled_context_validation_is_deferred_to_server(
+def test_subsampled_context_bounds_the_test_rows(
     config_type: type[ClassifierTabPFNConfig] | type[RegressorTabPFNConfig],
 ) -> None:
     settings = _limits(predict_row_pairs_budget=100)
@@ -121,15 +121,10 @@ def test_subsampled_context_validation_is_deferred_to_server(
         with pytest.raises(ValueError, match="upload"):
             validate_train_set(np.zeros((31, 10)), model_path=config.model_path)
         validate_train_set(np.zeros((30, 10)), model_path=config_type().model_path)
-        validate_test_set(
-            np.zeros((7, 10)),
-            None,
-            train_rows=30,
-            inference_config=config.inference_config,
-        )
-        with pytest.raises(ValueError, match="maximum of 1000000"):
+        # The longest context has 15 rows: 100 row pairs allow 6 test rows.
+        with pytest.raises(ValueError, match="maximum of 6"):
             validate_test_set(
-                _X(1_000_001),
+                np.zeros((7, 10)),
                 None,
                 train_rows=30,
                 inference_config=config.inference_config,
