@@ -414,16 +414,15 @@ class TestTabPFNRegressorInference(unittest.TestCase):
         with self.assertRaises(ValueError):
             tabpfn.fit(X_big, y_big)
 
-    def test_data_size_check_on_predict_with_oversized_data_raise_error(self):
-        # 1000 * 101 = 101_000 > max_cells=100_000
-        test_X = np.random.randn(1000, 101)
+    def test_data_size_check_on_predict_with_too_many_columns_raise_error(self):
+        # Rows split across calls; columns cannot. 2001 > max_cols=2000.
+        test_X = np.random.randn(10, 2001)
         tabpfn = TabPFNRegressor()
 
         # skip fitting
         tabpfn.model_id_ = UUID("00000000-0000-0000-0000-000000000000")
 
-        # test oversized cells
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "test columns"):
             tabpfn.predict(test_X)
 
     def test_data_check_on_predict_with_valid_data_pass(self):

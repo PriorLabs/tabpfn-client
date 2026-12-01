@@ -184,6 +184,18 @@ class _ServerTimingsMixin:
 
     # Class-level default so estimators pickled before this attribute existed load.
     _last_timings: dict[str, Any] | None = None
+    _last_meta: dict[str, Any]
+
+    def _store_predict_meta(self, results: list[PredictionResult]) -> None:
+        """Keep the metadata and timings of a prediction sent in `results`."""
+        # Metadata describes the request, and every request of a split
+        # prediction shares the same config; the last one stands for them all.
+        self._last_meta = results[-1].metadata
+        self._last_timings = (
+            results[0].timings
+            if len(results) == 1
+            else _combine_timings([r.timings for r in results])
+        )
 
     @property
     def last_predict_timings(self) -> dict[str, Any] | None:
@@ -456,6 +468,58 @@ class _AsyncMixin(ModelPersistenceMixin):
         if held is not None:
             self._pending_predict = None
         return output
+
+    def _send_predict(
+        self,
+        X: Any,
+        output_type: str,
+        task_config: ClassifierConfig | RegressorConfig,
+        chunks: list[np.ndarray] | None,
+    ) -> list[PredictionResult]:
+        """Predict `X` in one request, or in one request per chunk of its rows.
+
+        Args:
+            X: The test set, as the caller passed it.
+            output_type: The output the prediction is asked for.
+            task_config: The task config to send with each request.
+            chunks: The positions of the rows of each request, or None for one
+                request of all of `X`.
+
+        Returns:
+            One result per request, in the order of `chunks`.
+        """
+        thinking = _resolve_thinking_mode(self.thinking_mode, self.thinking_effort)
+        if chunks is None:
+            result = self._predict_holding(
+                output_type,
+                lambda on_accepted: InferenceClient.predict(
+                    _clean_text_features(X),
+                    fitted_train_set_id=self.model_id_,
+                    task_config=task_config,
+                    client_options=self.client_options,
+                    api_mode=self.api_mode,
+                    n_train_rows=self._n_train_rows,
+                    thinking=thinking,
+                    on_accepted=on_accepted,
+                ),
+            )
+            return [result]
+        return self._predict_holding(
+            output_type,
+            lambda on_accepted: InferenceClient.predict_chunks(
+                # A generator, so that each chunk is sliced only when it is sent.
+                (_clean_text_features(_take_rows(X, rows)) for rows in chunks),
+                fitted_train_set_id=self.model_id_,
+                task_config=task_config,
+                client_options=self.client_options,
+                api_mode=self.api_mode,
+                n_train_rows=self._n_train_rows,
+                thinking=thinking,
+                on_accepted=on_accepted,
+            ),
+            # Several jobs, whose ids the client logs if the wait stops.
+            hold=False,
+        )
 
     def _drop_pending_predict(self, reason: str) -> None:
         """Forget the pending prediction, if there is one, logging its id."""
@@ -1242,6 +1306,13 @@ class TabPFNClassifier(
         stays pending, for `wait_for_predict()` to resume and `save_model()` to
         save.
 
+        A test set larger than one request accepts, under the server's row,
+        cell and training x test row-pair limits, is split over several
+        requests and put back together in row order. Those that run as
+        background jobs overlap, up to 4 at once, and are not held: if the wait
+        for them stops, the client logs the ids of the predictions still
+        running. With `group_col`, the rows of a group stay in one request.
+
         Args:
             X: The input data for prediction.
 
@@ -1251,6 +1322,9 @@ class TabPFNClassifier(
         Raises:
             NotFittedError: If the model has no fit, or its fit is pending:
                 call `wait_for_fit()` first.
+            ValueError: If `X` exceeds the model's column limit, the group
+                columns are invalid, or a single row or group of `X` is more
+                than one request accepts.
             PredictFailedError: If the server reports that the prediction
                 failed, in answer to the prediction request or to a poll for it.
                 Another failed request raises RuntimeError, which
@@ -1273,6 +1347,13 @@ class TabPFNClassifier(
         stays pending, for `wait_for_predict()` to resume and `save_model()` to
         save.
 
+        A test set larger than one request accepts, under the server's row,
+        cell and training x test row-pair limits, is split over several
+        requests and put back together in row order. Those that run as
+        background jobs overlap, up to 4 at once, and are not held: if the wait
+        for them stops, the client logs the ids of the predictions still
+        running. With `group_col`, the rows of a group stay in one request.
+
         Args:
             X: The input data for prediction.
 
@@ -1283,6 +1364,9 @@ class TabPFNClassifier(
         Raises:
             NotFittedError: If the model has no fit, or its fit is pending:
                 call `wait_for_fit()` first.
+            ValueError: If `X` exceeds the model's column limit, the group
+                columns are invalid, or a single row or group of `X` is more
+                than one request accepts.
             PredictFailedError: If the server reports that the prediction
                 failed, in answer to the prediction request or to a poll for it.
                 Another failed request raises RuntimeError, which
@@ -1322,7 +1406,8 @@ class TabPFNClassifier(
             NotFittedError: If the model has no fit, or its fit is pending:
                 call `wait_for_fit()` first.
             ValueError: If `output_type` is not `"preds"` or `"probas"`, `X`
-                exceeds the model limits or the group columns are invalid.
+                exceeds the model limits or is more than one request accepts,
+                or the group columns are invalid.
             RuntimeError: If the server does not run predictions as background
                 jobs.
             PredictFailedError: If the server reports that the prediction
@@ -1331,9 +1416,11 @@ class TabPFNClassifier(
         # IMPORTANT: self._get_predict_params() should be called first to make sure
         # we capture the original user-provided values.
         predict_params = self._get_predict_params(locals())
-        X_clean, task_config = self._prepare_predict(X, output_type, predict_params)
+        task_config, _ = self._prepare_predict(
+            X, output_type, predict_params, split=False
+        )
         fitted_test_set_id = InferenceClient.submit_predict(
-            X_clean,
+            _clean_text_features(X),
             fitted_train_set_id=self.model_id_,
             task_config=task_config,
             client_options=self.client_options,
@@ -1364,8 +1451,8 @@ class TabPFNClassifier(
             TimeoutError: If the prediction has not completed within
                 `TABPFN_CLIENT_ASYNC_POLL_TIMEOUT` seconds.
         """
-        _, result = self._await_pending_predict()
-        output = self._finish_predict(result)
+        pending, result = self._await_pending_predict()
+        output = self._finish_predict([result], pending.output_type, None)
         self._pending_predict = None
         return output
 
@@ -1602,34 +1689,29 @@ class TabPFNClassifier(
         # IMPORTANT: self._get_predict_params() should be called first to make sure
         # we capture the original user-provided values.
         predict_params = self._get_predict_params(locals())
-        X_clean, task_config = self._prepare_predict(X, output_type, predict_params)
-        result = self._predict_holding(
-            output_type,
-            lambda on_accepted: InferenceClient.predict(
-                X_clean,
-                fitted_train_set_id=self.model_id_,
-                task_config=task_config,
-                client_options=self.client_options,
-                api_mode=self.api_mode,
-                n_train_rows=self._n_train_rows,
-                thinking=_resolve_thinking_mode(
-                    self.thinking_mode, self.thinking_effort
-                ),
-                on_accepted=on_accepted,
-            ),
+        task_config, chunks = self._prepare_predict(
+            X, output_type, predict_params, split=True
         )
-        return self._finish_predict(result)
+        results = self._send_predict(X, output_type, task_config, chunks)
+        return self._finish_predict(results, output_type, chunks)
 
     def _prepare_predict(
         self,
         X: Any,
         output_type: str,
         predict_params: ClassifierPredictParams,
-    ) -> tuple[Any, ClassifierConfig]:
+        *,
+        split: bool,
+    ) -> tuple[ClassifierConfig, list[np.ndarray] | None]:
         """Check that the model can predict `X`, and build the request for it.
 
+        `split` says whether the caller splits a test set that one request
+        cannot cover, as `predict()` does; otherwise such a test set raises
+        `ValueError`.
+
         Returns:
-            `X` with its text cleaned, and the task config to send with it.
+            The task config to send, and the positions of the rows of each
+            request when `X` has to be split, else None.
         """
         # Before `init()`, so that a model with nothing to predict with fails
         # without authenticating first.
@@ -1648,11 +1730,12 @@ class TabPFNClassifier(
             predict_params=predict_params,
         )
 
-        validate_test_set(
+        rows_per_call = validate_test_set(
             X,
             output_type,
             tabpfn_config.model_path,
             train_rows=self._n_train_rows,
+            split=True,
             inference_config=tabpfn_config.inference_config,
         )
         _validate_group_columns(
@@ -1662,22 +1745,30 @@ class TabPFNClassifier(
             time_col=self.time_col,
             group_time_col=self.group_time_col,
         )
-        X_clean = _clean_text_features(X)
+        chunks = _test_set_chunks(X, rows_per_call, self.group_col, split=split)
 
         if (
             "sentry-trace" not in self.client_options.headers
             and self._last_trace_id is not None
         ):
             self.client_options.headers["sentry-trace"] = self._last_trace_id
-        return X_clean, task_config
+        return task_config, chunks
 
-    def _finish_predict(self, result: PredictionResult) -> np.ndarray:
-        """Store the metadata and timings of a prediction, and return its output."""
-        # Unpack and store metadata
-        self._last_meta = result.metadata
-        self._last_timings = result.timings
+    def _finish_predict(
+        self,
+        results: list[PredictionResult],
+        output_type: str,
+        chunks: list[np.ndarray] | None,
+    ) -> np.ndarray:
+        """Store the metadata and timings of a prediction, and return its output.
 
-        return cast("np.ndarray", result.y_pred)
+        `results` holds one result per request the prediction was sent in, for
+        the rows `chunks` lists.
+        """
+        self._store_predict_meta(results)
+        if chunks is None:
+            return cast("np.ndarray", results[0].y_pred)
+        return _merge_predictions([r.y_pred for r in results], output_type, chunks)
 
     def _get_tabpfn_config(self) -> ClassifierTabPFNConfig:
         """Build the model config from the constructor parameters that are not None."""
@@ -2154,9 +2245,14 @@ class TabPFNRegressor(
         for a prediction the server runs as a background job, the model holds
         it: if the wait stops, for a timeout or an interrupt, the prediction
         stays pending, for `wait_for_predict()` to resume and `save_model()` to
-        save. A `"full"` output split over several requests is not held: if the
-        wait for it stops, the client logs the ids of the predictions still
-        running.
+        save.
+
+        A test set larger than one request accepts, under the server's row,
+        cell and training x test row-pair limits, is split over several
+        requests and put back together in row order. Those that run as
+        background jobs overlap, up to 4 at once, and are not held: if the wait
+        for them stops, the client logs the ids of the predictions still
+        running. With `group_col`, the rows of a group stay in one request.
 
         Args:
             X: The input data, of shape (n_samples, n_features).
@@ -2196,9 +2292,10 @@ class TabPFNRegressor(
             NotFittedError: If the model has no fit, or its fit is pending:
                 call `wait_for_fit()` first.
             ValueError: If `output_type` is not one of the above, `X` exceeds
-                the model limits or the group columns are invalid.
-            RuntimeError: If a `"full"` prediction split across several requests
-                returns fields that cannot be combined.
+                the model's column limit, the group columns are invalid, or a
+                single row or group of `X` is more than one request accepts.
+            RuntimeError: If a `"main"` or `"full"` prediction split across
+                several requests returns fields that cannot be combined.
             PredictFailedError: If the server reports that the prediction
                 failed, in answer to the prediction request or to a poll for it.
                 Another failed request raises RuntimeError, which
@@ -2212,50 +2309,11 @@ class TabPFNRegressor(
         # IMPORTANT: self._get_predict_params() should be called first to make sure
         # we capture the original user-provided values.
         predict_params = self._get_predict_params(locals())
-        task_config, rows_per_call = self._prepare_predict(
-            X, output_type, predict_params, split_full_output=True
+        task_config, chunks = self._prepare_predict(
+            X, output_type, predict_params, split=True
         )
-
-        thinking = _resolve_thinking_mode(self.thinking_mode, self.thinking_effort)
-        if rows_per_call is None:
-            result = self._predict_holding(
-                output_type,
-                lambda on_accepted: InferenceClient.predict(
-                    _clean_text_features(X),
-                    fitted_train_set_id=self.model_id_,
-                    task_config=task_config,
-                    client_options=self.client_options,
-                    api_mode=self.api_mode,
-                    n_train_rows=self._n_train_rows,
-                    thinking=thinking,
-                    on_accepted=on_accepted,
-                ),
-            )
-            results = [result]
-        else:
-            results = self._predict_holding(
-                output_type,
-                lambda on_accepted: InferenceClient.predict_chunks(
-                    # A generator, so that each chunk is sliced only when it is
-                    # sent.
-                    (
-                        _clean_text_features(
-                            _row_slice(X, start, start + rows_per_call)
-                        )
-                        for start in range(0, X.shape[0], rows_per_call)
-                    ),
-                    fitted_train_set_id=self.model_id_,
-                    task_config=task_config,
-                    client_options=self.client_options,
-                    api_mode=self.api_mode,
-                    n_train_rows=self._n_train_rows,
-                    thinking=thinking,
-                    on_accepted=on_accepted,
-                ),
-                # Several jobs, whose ids the client logs if the wait stops.
-                hold=False,
-            )
-        return self._finish_predict(results, output_type)
+        results = self._send_predict(X, output_type, task_config, chunks)
+        return self._finish_predict(results, output_type, chunks)
 
     def submit_predict(
         self,
@@ -2275,9 +2333,7 @@ class TabPFNRegressor(
 
         Args:
             X: The input data, of shape (n_samples, n_features).
-            output_type: The type of output to return, as for `predict()`. A
-                `"full"` output must fit in one response; `predict()` splits a
-                larger one over several requests.
+            output_type: The type of output to return, as for `predict()`.
             quantiles: The quantiles to return if `output_type="quantiles"`, as
                 for `predict()`.
 
@@ -2288,8 +2344,8 @@ class TabPFNRegressor(
             NotFittedError: If the model has no fit, or its fit is pending:
                 call `wait_for_fit()` first.
             ValueError: If `output_type` is not one `predict()` takes, `X`
-                exceeds the model limits, the group columns are invalid, or a
-                `"full"` output for `X` does not fit in one response.
+                exceeds the model limits or is more than one request accepts
+                (`predict()` splits it), or the group columns are invalid.
             RuntimeError: If the server does not run predictions as background
                 jobs.
             PredictFailedError: If the server reports that the prediction
@@ -2299,7 +2355,7 @@ class TabPFNRegressor(
         # we capture the original user-provided values.
         predict_params = self._get_predict_params(locals())
         task_config, _ = self._prepare_predict(
-            X, output_type, predict_params, split_full_output=False
+            X, output_type, predict_params, split=False
         )
         fitted_test_set_id = InferenceClient.submit_predict(
             _clean_text_features(X),
@@ -2334,7 +2390,7 @@ class TabPFNRegressor(
                 `TABPFN_CLIENT_ASYNC_POLL_TIMEOUT` seconds.
         """
         pending, result = self._await_pending_predict()
-        output = self._finish_predict([result], pending.output_type)
+        output = self._finish_predict([result], pending.output_type, None)
         self._pending_predict = None
         return output
 
@@ -2576,17 +2632,17 @@ class TabPFNRegressor(
         output_type: str,
         predict_params: RegressorPredictParams,
         *,
-        split_full_output: bool,
-    ) -> tuple[RegressorConfig, int | None]:
+        split: bool,
+    ) -> tuple[RegressorConfig, list[np.ndarray] | None]:
         """Check that the model can predict `X`, and build the request for it.
 
-        `split_full_output` says whether the caller splits a `"full"` output
-        that one response cannot cover, as `predict()` does; otherwise such an
-        output raises `ValueError`.
+        `split` says whether the caller splits a test set that one request
+        cannot cover, as `predict()` does; otherwise such a test set raises
+        `ValueError`.
 
         Returns:
-            The task config to send, and the rows one request may cover when a
-            `"full"` output for `X` has to be split, else None.
+            The task config to send, and the positions of the rows of each
+            request when `X` has to be split, else None.
         """
         # Before `init()`, so that a model with nothing to predict with fails
         # without authenticating first.
@@ -2605,32 +2661,14 @@ class TabPFNRegressor(
             predict_params=predict_params,
         )
 
-        # A full-output response carries one logit per histogram bar for every
-        # test row, so the server caps the rows a single response may cover.
-        # Splitting the call keeps the returned arrays identical to what one
-        # unrestricted call would have produced.
-        rows_per_call = (
-            _full_output_row_limit(tabpfn_config.model_path)
-            if output_type == "full"
-            else None
-        )
-        chunked = rows_per_call is not None and X.shape[0] > rows_per_call
-        validate_test_set(
+        rows_per_call = validate_test_set(
             X,
             output_type,
             tabpfn_config.model_path,
             train_rows=self._n_train_rows,
+            split=True,
             inference_config=tabpfn_config.inference_config,
-            split_full_output=chunked,
         )
-        # A pending prediction holds one id, so a background prediction is one
-        # request.
-        if chunked and not split_full_output:
-            raise ValueError(
-                f"The full output for {X.shape[0]} test rows is too large for one "
-                f"background prediction, which covers at most {rows_per_call} "
-                "rows; use predict(), which splits it."
-            )
         _validate_group_columns(
             X,
             enabled=_resolve_thinking_mode(self.thinking_mode, self.thinking_effort),
@@ -2638,6 +2676,7 @@ class TabPFNRegressor(
             time_col=self.time_col,
             group_time_col=self.group_time_col,
         )
+        chunks = _test_set_chunks(X, rows_per_call, self.group_col, split=split)
 
         # NOTE(@trace_id)
         # If this instance reuses a previous fit (restored by `load_model()` or
@@ -2650,30 +2689,25 @@ class TabPFNRegressor(
             and self._last_trace_id is not None
         ):
             self.client_options.headers["sentry-trace"] = self._last_trace_id
-        return task_config, rows_per_call if chunked else None
+        return task_config, chunks
 
     def _finish_predict(
         self,
         results: list[PredictionResult],
         output_type: str,
+        chunks: list[np.ndarray] | None,
     ) -> np.ndarray | list[np.ndarray] | dict[str, np.ndarray]:
         """Store the metadata and timings of a prediction, and shape its output.
 
-        `results` holds one result per request the prediction was sent in.
+        `results` holds one result per request the prediction was sent in, for
+        the rows `chunks` lists.
         """
-        if len(results) > 1:
-            # Metadata describes the request, and every chunk shares the same
-            # config; the last one stands for the whole prediction.
-            self._last_meta = results[-1].metadata
-            self._last_timings = _combine_timings([r.timings for r in results])
-            output = _merge_full_outputs(
-                [cast("dict[str, np.ndarray]", r.y_pred) for r in results]
-            )
-        else:
-            # Unpack and store metadata
-            self._last_meta = results[0].metadata
-            self._last_timings = results[0].timings
-            output = results[0].y_pred
+        self._store_predict_meta(results)
+        output = (
+            results[0].y_pred
+            if chunks is None
+            else _merge_predictions([r.y_pred for r in results], output_type, chunks)
+        )
 
         if output_type == "quantiles" and isinstance(output, np.ndarray):
             return list(output) if output.ndim == 2 else [output]
@@ -2803,12 +2837,6 @@ def _limit_for_model_path(model_path: str | None) -> ModelLimit | None:
     return model_limit_from_version(model_version, api_settings.model_limits)
 
 
-def _full_output_row_limit(model_path: str | None) -> int | None:
-    """Rows a single `output_type="full"` response may cover, None if unknown."""
-    limit = _limit_for_model_path(model_path)
-    return limit.test_set_max_rows_w_full_regression_output if limit else None
-
-
 def _test_row_limit(
     limit: ModelLimit,
     train_rows: int | None,
@@ -2823,14 +2851,31 @@ def _test_row_limit(
     return max_rows
 
 
+def _rows_per_call(
+    limit: ModelLimit,
+    n_cols: int,
+    output_type: str | None,
+    train_rows: int | None,
+    inference_config: dict[str, Any] | None,
+) -> int:
+    """Most test rows one predict call accepts under the row and cell limits."""
+    max_rows = min(
+        _test_row_limit(limit, train_rows, inference_config),
+        limit.test_set_max_cells // max(n_cols, 1),
+    )
+    if output_type == "full":
+        max_rows = min(max_rows, limit.test_set_max_rows_w_full_regression_output)
+    return max_rows
+
+
 def validate_test_set(
     X: pd.DataFrame | np.ndarray,
     output_type: str | None,
     model_path: str | None = None,
     train_rows: int | None = None,
-    split_full_output: bool = False,
+    split: bool = False,
     inference_config: dict[str, Any] | None = None,
-):
+) -> int | None:
     """Check the integrity of the test data.
 
     Args:
@@ -2839,39 +2884,189 @@ def validate_test_set(
         model_path: The model the data is predicted with; selects the limits.
         train_rows: Rows of the fitted train set. Caps the test rows through the
             server's row-pairs budget unless `inference_config` subsamples.
-        split_full_output: Whether the caller honours the full-output row cap by
-            splitting the request, so that cap is not enforced here.
+        split: Whether the caller splits `X` across calls of at most the
+            returned number of rows, so that the row and cell limits only
+            bound one call.
         inference_config: The estimator's inference config.
 
+    Returns:
+        The most test rows one predict call accepts, or None if the server's
+        limits are unknown.
+
     Raises:
-        ValueError: If `X` exceeds the model's row, column or cell limits.
+        ValueError: If `X` exceeds the model's column limit, or, unless
+            `split`, its row or cell limits; with `split`, if not even one row
+            fits in a call.
     """
     limit = _limit_for_model_path(model_path)
     if limit is None:
-        return
+        return None
+
+    n_rows, n_cols = X.shape[0], X.shape[1]
+    rows_per_call = _rows_per_call(
+        limit, n_cols, output_type, train_rows, inference_config
+    )
+    if split:
+        if n_cols > limit.max_cols:
+            raise ValueError(
+                f"The number of test columns ({n_cols}) exceeds the maximum of {limit.max_cols}."
+            )
+        if rows_per_call < 1:
+            raise ValueError(
+                "Not even one test row fits in a predict call: "
+                f"{_unsplittable_reason(limit, n_cols, train_rows, inference_config)}"
+            )
+        return rows_per_call
 
     max_rows = _test_row_limit(limit, train_rows, inference_config)
-    if X.shape[0] > max_rows:
+    if n_rows > max_rows:
         raise ValueError(
-            f"The number of test rows ({X.shape[0]}) exceeds the maximum of {max_rows}. "
+            f"The number of test rows ({n_rows}) exceeds the maximum of {max_rows}. "
             "Split the test set across multiple calls to reduce the number of rows."
         )
-    if X.shape[1] > limit.max_cols:
+    if n_cols > limit.max_cols:
         raise ValueError(
-            f"The number of test columns ({X.shape[1]}) exceeds the maximum of {limit.max_cols}."
+            f"The number of test columns ({n_cols}) exceeds the maximum of {limit.max_cols}."
         )
-    n_cells = X.shape[0] * X.shape[1]
+    n_cells = n_rows * n_cols
     if n_cells > limit.test_set_max_cells:
         raise ValueError(
             f"The number of test cells ({n_cells}) exceeds the maximum of {limit.test_set_max_cells}. "
             "Split the test set across multiple calls to reduce the number of cells."
         )
-    if output_type == "full" and not split_full_output:
-        if X.shape[0] > limit.test_set_max_rows_w_full_regression_output:
+    if output_type == "full":
+        if n_rows > limit.test_set_max_rows_w_full_regression_output:
             raise ValueError(
-                f"The number of test rows ({X.shape[0]}) exceeds the maximum of {limit.test_set_max_rows_w_full_regression_output} "
+                f"The number of test rows ({n_rows}) exceeds the maximum of {limit.test_set_max_rows_w_full_regression_output} "
                 "for full regression output."
             )
+    return rows_per_call
+
+
+def _unsplittable_reason(
+    limit: ModelLimit,
+    n_cols: int,
+    train_rows: int | None,
+    inference_config: dict[str, Any] | None,
+) -> str:
+    """Which limit leaves no room for a single test row in a predict call."""
+    if _test_row_limit(limit, train_rows, inference_config) < 1:
+        return (
+            f"the {train_rows} rows of the fitted training set exceed the "
+            f"server's budget of {limit.predict_row_pairs_budget} training x test "
+            "row pairs per call. Fit on fewer rows."
+        )
+    if n_cols > limit.test_set_max_cells:
+        return (
+            f"one row has {n_cols} cells, more than the maximum of "
+            f"{limit.test_set_max_cells}."
+        )
+    return "the server allows no test rows for this output type."
+
+
+def _test_set_chunks(
+    X: Any,
+    rows_per_call: int | None,
+    group_col: str | list[str] | None,
+    *,
+    split: bool,
+) -> list[np.ndarray] | None:
+    """Split the rows of `X` into predict calls of at most `rows_per_call` rows.
+
+    With `group_col`, the rows of a group stay in one call: a prediction may
+    pool over the test rows of its group.
+
+    Args:
+        X: The test set.
+        rows_per_call: The most rows one call accepts; None if unknown.
+        group_col: The column(s) whose joint value is a row's group.
+        split: Whether the caller sends several calls. A background
+            prediction is one call, as a pending prediction holds one id.
+
+    Returns:
+        The positions of the rows of each call, or None if one call covers `X`.
+
+    Raises:
+        ValueError: If `X` needs several calls and `split` is False, or a group
+            has more rows than one call accepts.
+    """
+    n_rows = X.shape[0]
+    if rows_per_call is None or n_rows <= rows_per_call:
+        return None
+    if not split:
+        raise ValueError(
+            f"The {n_rows} test rows are too many for one background prediction, "
+            f"which covers at most {rows_per_call} rows; use predict(), which "
+            "splits them across several."
+        )
+    if group_col is None:
+        return [
+            np.arange(start, min(start + rows_per_call, n_rows))
+            for start in range(0, n_rows, rows_per_call)
+        ]
+
+    group_cols = [group_col] if isinstance(group_col, str) else list(group_col)
+    # Numbered in order of first appearance.
+    group_of_row = (
+        cast(pd.DataFrame, X)[group_cols]
+        .groupby(group_cols, sort=False, dropna=False)
+        .ngroup()
+        .to_numpy()
+    )
+    group_sizes = np.bincount(group_of_row)
+    largest = int(group_sizes.argmax())
+    if group_sizes[largest] > rows_per_call:
+        first_row = int(np.flatnonzero(group_of_row == largest)[0])
+        key = cast(pd.DataFrame, X)[group_cols].iloc[first_row].tolist()
+        raise ValueError(
+            f"The group {key if len(key) > 1 else key[0]!r} has "
+            f"{group_sizes[largest]} test rows, but one predict call accepts at "
+            f"most {rows_per_call}. The rows of a group are predicted in one "
+            "call; predict fewer rows of that group."
+        )
+
+    call_of_group = np.empty(len(group_sizes), dtype=np.int64)
+    call, filled = 0, 0
+    for group, size in enumerate(group_sizes):
+        if filled + size > rows_per_call:
+            call, filled = call + 1, 0
+        call_of_group[group] = call
+        filled += size
+    call_of_row = call_of_group[group_of_row]
+    rows_by_call = np.argsort(call_of_row, kind="stable")
+    return np.split(rows_by_call, np.cumsum(np.bincount(call_of_row))[:-1])
+
+
+def _take_rows(X: Any, rows: np.ndarray) -> Any:
+    """Return the rows of `X` at `rows`, keeping its container type."""
+    if rows[-1] - rows[0] + 1 == len(rows):
+        # Contiguous: a slice, which a tensor and a view-friendly array take as is.
+        start, stop = int(rows[0]), int(rows[-1]) + 1
+        return X.iloc[start:stop] if isinstance(X, pd.DataFrame) else X[start:stop]
+    return X.iloc[rows] if isinstance(X, pd.DataFrame) else X[rows]
+
+
+def _merge_predictions(
+    parts: list[Any], output_type: str, chunks: list[np.ndarray]
+) -> Any:
+    """Stitch the predictions of each call back into those of the whole test set.
+
+    Args:
+        parts: The prediction of each call, in the order of `chunks`.
+        output_type: The output the prediction is asked for.
+        chunks: The positions in the test set of each call's rows.
+    """
+    order = np.argsort(np.concatenate(chunks), kind="stable")
+    if isinstance(parts[0], dict):
+        merged = _merge_full_outputs(parts)
+        for key, axis in _FULL_OUTPUT_ROW_AXIS.items():
+            if axis is not None and key in merged:
+                merged[key] = np.take(merged[key], order, axis=axis)
+        return merged
+    arrays = [np.asarray(p) for p in parts]
+    # Quantiles come as one row of values per quantile.
+    axis = 1 if output_type == "quantiles" and arrays[0].ndim == 2 else 0
+    return np.take(np.concatenate(arrays, axis=axis), order, axis=axis)
 
 
 def _restore_masked_logits(logits: np.ndarray) -> np.ndarray:
@@ -2882,13 +3077,6 @@ def _restore_masked_logits(logits: np.ndarray) -> np.ndarray:
     """
     logits = np.asarray(logits, dtype=float)
     return np.where(np.isnan(logits), -np.inf, logits)
-
-
-def _row_slice(X: Any, start: int, stop: int) -> Any:
-    """Return rows `[start:stop)` of `X`, keeping its container type."""
-    if isinstance(X, pd.DataFrame):
-        return X.iloc[start:stop]
-    return X[start:stop]
 
 
 # Axis along which each `output_type="full"` array runs over test rows. None
@@ -2909,7 +3097,7 @@ def _merge_full_outputs(parts: list[dict[str, np.ndarray]]) -> dict[str, np.ndar
     unknown = sorted(set(parts[0]) - set(_FULL_OUTPUT_ROW_AXIS))
     if unknown:
         raise RuntimeError(
-            f"Cannot combine full regression output across calls: the server "
+            f"Cannot combine the predictions of a split test set: the server "
             f"returned unrecognised field(s) {unknown}. Upgrade tabpfn-client, "
             f"or split the test set yourself and merge the results."
         )
