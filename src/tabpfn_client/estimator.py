@@ -2873,8 +2873,10 @@ def validate_test_set(
     output_type: str | None,
     model_path: str | None = None,
     train_rows: int | None = None,
-    split: bool = False,
+    split_full_output: bool | None = None,
     inference_config: dict[str, Any] | None = None,
+    *,
+    split: bool = False,
 ) -> int | None:
     """Check the integrity of the test data.
 
@@ -2884,10 +2886,14 @@ def validate_test_set(
         model_path: The model the data is predicted with; selects the limits.
         train_rows: Rows of the fitted train set. Caps the test rows through the
             server's row-pairs budget unless `inference_config` subsamples.
+        split_full_output: Deprecated, use `split`. Whether the caller
+            honours the full-output row cap by splitting the request, so that
+            cap alone is not enforced here; every other limit still is.
+            Ignored when `split` is set, since `split` lifts that cap too.
+        inference_config: The estimator's inference config.
         split: Whether the caller splits `X` across calls of at most the
             returned number of rows, so that the row and cell limits only
             bound one call.
-        inference_config: The estimator's inference config.
 
     Returns:
         The most test rows one predict call accepts, or None if the server's
@@ -2898,6 +2904,14 @@ def validate_test_set(
             `split`, its row or cell limits; with `split`, if not even one row
             fits in a call.
     """
+    if split_full_output is not None:
+        warnings.warn(
+            "`split_full_output` is deprecated and will be removed in a future "
+            "release; use `split=True`, which lifts every row and cell limit "
+            "and returns the most rows one call accepts.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
     limit = _limit_for_model_path(model_path)
     if limit is None:
         return None
@@ -2934,7 +2948,7 @@ def validate_test_set(
             f"The number of test cells ({n_cells}) exceeds the maximum of {limit.test_set_max_cells}. "
             "Split the test set across multiple calls to reduce the number of cells."
         )
-    if output_type == "full":
+    if output_type == "full" and not split_full_output:
         if n_rows > limit.test_set_max_rows_w_full_regression_output:
             raise ValueError(
                 f"The number of test rows ({n_rows}) exceeds the maximum of {limit.test_set_max_rows_w_full_regression_output} "

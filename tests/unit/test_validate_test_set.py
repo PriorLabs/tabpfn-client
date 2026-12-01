@@ -1,3 +1,4 @@
+import warnings
 from typing import Any
 from unittest.mock import patch
 
@@ -151,3 +152,39 @@ def test_validate_train_set_accepts_two_rows() -> None:
             np.zeros(2),
             model_path=ClassifierTabPFNConfig().model_path,
         )
+
+
+def test_split_full_output_lifts_only_the_full_output_cap() -> None:
+    with patch.object(ServiceClient, "get_settings", return_value=_limits()):
+        with pytest.raises(ValueError, match="full regression output"):
+            validate_test_set(_X(401), "full")
+        with pytest.warns(DeprecationWarning, match="split_full_output"):
+            validate_test_set(_X(401), "full", split_full_output=True)
+        with pytest.warns(DeprecationWarning, match="split_full_output"):
+            with pytest.raises(ValueError, match="exceeds the maximum of 1000000"):
+                validate_test_set(_X(1_000_001), "full", split_full_output=True)
+        with pytest.warns(DeprecationWarning, match="split_full_output"):
+            with pytest.raises(ValueError, match="full regression output"):
+                validate_test_set(_X(401), "full", split_full_output=False)
+
+
+def test_split_full_output_keeps_its_positional_slot() -> None:
+    with patch.object(ServiceClient, "get_settings", return_value=_limits()):
+        with pytest.warns(DeprecationWarning, match="split_full_output"):
+            validate_test_set(_X(401), "full", None, None, True)
+
+
+def test_split_takes_precedence_over_split_full_output() -> None:
+    with patch.object(ServiceClient, "get_settings", return_value=_limits()):
+        with pytest.warns(DeprecationWarning, match="split_full_output"):
+            rows = validate_test_set(
+                _X(2_000_000), "full", split_full_output=False, split=True
+            )
+    assert rows == 400
+
+
+def test_split_warns_nothing() -> None:
+    with patch.object(ServiceClient, "get_settings", return_value=_limits()):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            assert validate_test_set(_X(2_000_000), "full", split=True) == 400
