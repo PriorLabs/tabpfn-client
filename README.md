@@ -126,7 +126,8 @@ model.predict_proba(X_test)
 
 Notes:
 
-- Thinking mode is only supported on v3 models. Leave `model_path` at its default (`"auto"`, which lets the server pick the latest default — currently a v3 model) or set it explicitly to a v3 model. Combining thinking with a v2 or v2.5 `model_path` raises `ValueError` client-side.
+- Thinking mode runs on v3, v3.5 and v4 models. Leave `model_path` at its default or pick a model of one of those versions; the server rejects other models.
+- Thinking mode cannot be combined with `fit_mode="fit_with_cache"`; `fit()` and `submit_fit()` raise `ValueError` before the upload.
 - `thinking_timeout_s` and `thinking_metric` are only consulted when thinking is enabled; passing them without `thinking_mode=True` or `thinking_effort=...` raises `ValueError`.
 - Thinking-mode fits take longer than regular fits (often several minutes).
 - Thinking-mode fits draw from a **separate, smaller budget** than regular fits — they do not count against your regular prediction allowance, and you cannot use your regular allowance for them. The number of thinking-mode fits you can run per day is limited. If you need more capacity, request an increase via [platform.priorlabs.ai](https://platform.priorlabs.ai).
@@ -151,7 +152,7 @@ Notes:
 
 - `fit_mode` accepts `"fit_preprocessors"` (the default) or `"fit_with_cache"`.
 - Predictions are the same either way — caching changes the speed, not the model.
-- Not compatible with thinking mode.
+- Not compatible with thinking mode: combining the two raises `ValueError` before the upload.
 
 ## Saving and Loading Fitted Models
 
