@@ -32,18 +32,18 @@ def _data(estimator_cls):
 
 @pytest.mark.parametrize("estimator_cls", ESTIMATORS)
 @pytest.mark.parametrize(
-    ("options", "match"),
-    [
-        ({"thinking_mode": True}, "thinking mode"),
-        ({"thinking_effort": "low"}, "thinking mode"),
-    ],
+    "options", [{"thinking_mode": True}, {"thinking_effort": "low"}]
 )
-def test_v4_rejects_unsupported_options_before_upload(estimator_cls, options, match):
+def test_v4_fits_in_thinking_mode(estimator_cls, options):
     model = estimator_cls.create_default_for_version(ModelVersion.V4, **options)
-    with patch.object(InferenceClient, "fit_with_result") as mock_fit:
-        with pytest.raises(ValueError, match=match):
-            model.fit(*_data(estimator_cls))
-    mock_fit.assert_not_called()
+    with patch.object(
+        InferenceClient, "fit_with_result", return_value=_DUMMY_FIT
+    ) as mock_fit:
+        model.fit(*_data(estimator_cls))
+    kwargs = mock_fit.call_args.kwargs
+    assert kwargs["task_config"].tabpfn_config.model_path == "v4_default"
+    assert "thinking" in kwargs["tabpfn_systems"]
+    assert kwargs["thinking_config"] is not None
 
 
 @pytest.mark.parametrize("estimator_cls", ESTIMATORS)
