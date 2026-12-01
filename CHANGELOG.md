@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.2] - 2026-12-01
+
+### Added
+
+- TabPFN v4 runs in thinking mode: `thinking_mode=True` or `thinking_effort` with a v4 model no longer raises `ValueError`. ([#483](https://github.com/PriorLabs/tabpfn-client/pull/483))
+- `predict()` and `predict_proba()` split a test set over several requests when it exceeds the server's per-request limits on rows, training x test row pairs or cells, or the rows predicted against a `fit_mode="fit_with_cache"` fit, and return the predictions in row order; with `group_col`, the rows of a group stay in one request. This covers every output type and thinking mode. ([#484](https://github.com/PriorLabs/tabpfn-client/pull/484))
+
+### Fixed
+
+- `fit_mode="fit_with_cache"` combined with thinking mode raises `ValueError` before the upload, instead of failing on the server after it. ([#484](https://github.com/PriorLabs/tabpfn-client/pull/484))
+
+
 ## [0.11.1] - 2026-11-30
 
 ### Added
