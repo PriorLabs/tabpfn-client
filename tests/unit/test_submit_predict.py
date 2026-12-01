@@ -397,8 +397,8 @@ class TestSubmitPredict:
         with _offline_server(settings=settings) as server:
             with pytest.raises(
                 ValueError,
-                match=r"too large for one background prediction, which covers at "
-                r"most 2 rows; use predict\(\), which splits it",
+                match=r"too many for one background prediction, which covers at "
+                r"most 2 rows; use predict\(\), which splits them",
             ):
                 model.submit_predict(X_TEST, output_type="full")
 

@@ -359,21 +359,29 @@ class TestLoadedEstimator:
         assert kwargs["fitted_train_set_id"] == MODEL_ID
         assert kwargs["task_config"].tabpfn_config.n_estimators == 4
 
-    def test_row_budget_is_enforced_after_loading(self):
+    def test_row_budget_splits_after_loading(self):
         # The server caps n_train_rows * n_test_rows per call. The saved row
-        # count keeps that check on the client after loading, so an oversized
-        # test set fails before anything is uploaded.
+        # count keeps that cap on the client after loading, so an oversized
+        # test set is split into calls the server accepts.
         loaded = TabPFNRegressor.load_model(_fitted_regressor().save_model())
         settings = GetSettingsResponse.model_validate(
             _api_settings_payload(predict_row_pairs_budget=N_TRAIN_ROWS * 2)
         )
+        sent: list[int] = []
+
+        def predict_chunks(x_chunks, **kwargs):
+            sizes = [len(x) for x in x_chunks]
+            sent.extend(sizes)
+            return [PredictionResult(y_pred=np.zeros(n), metadata={}) for n in sizes]
 
         with (
             patch("tabpfn_client.estimator.init"),
             patch.object(ServiceClient, "get_settings", return_value=settings),
-            pytest.raises(ValueError, match="exceeds the maximum of 2"),
+            patch.object(InferenceClient, "predict_chunks", side_effect=predict_chunks),
         ):
             loaded.predict(np.random.randn(3, 2))
+
+        assert sent == [2, 1]
 
     def test_shares_nothing_mutable_with_the_record(self):
         record = _fitted_regressor(categorical_features_indices=[0]).save_model()

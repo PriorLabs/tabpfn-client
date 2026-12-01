@@ -13,6 +13,7 @@ import pandas as pd
 
 from tabpfn_client.client import ServiceClient
 from tabpfn_client.estimator import (
+    CACHED_FIT_MAX_TEST_ROWS,
     TabPFNClassifier,
     TabPFNRegressor,
     _limit_for_model_path,
@@ -23,8 +24,7 @@ from tabpfn_client.estimator import (
 # grows, and much smaller requests pay the minimum charge per request. See
 # `estimate_cost`. 100 float features take 40 MB per batch.
 DEFAULT_BATCH_SIZE = 50_000
-# The API rejects a predict of more rows against a cached fit.
-CACHED_FIT_BATCH_SIZE = 10_000
+CACHED_FIT_BATCH_SIZE = CACHED_FIT_MAX_TEST_ROWS
 
 
 @dataclass
