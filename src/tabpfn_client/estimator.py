@@ -1165,6 +1165,7 @@ class TabPFNClassifier(
 
         # NOTE: Always resolve, do not re-assign to self.thinking_mode, user could change effort.
         thinking_mode = _resolve_thinking_mode(self.thinking_mode, self.thinking_effort)
+        _validate_fit_mode(self.fit_mode, thinking=thinking_mode)
         validate_train_set(
             X, y, model_path=tabpfn_config.model_path, thinking=thinking_mode
         )
@@ -2086,6 +2087,7 @@ class TabPFNRegressor(
         tabpfn_config = self._get_tabpfn_config()
 
         thinking_mode = _resolve_thinking_mode(self.thinking_mode, self.thinking_effort)
+        _validate_fit_mode(self.fit_mode, thinking=thinking_mode)
         validate_train_set(
             X, y, model_path=tabpfn_config.model_path, thinking=thinking_mode
         )
@@ -3039,6 +3041,19 @@ def _resolve_thinking_mode(enabled: bool, effort: str | None = None) -> bool:
     if effort:
         return True
     return False
+
+
+def _validate_fit_mode(fit_mode: str | None, *, thinking: bool) -> None:
+    """Reject a fit mode thinking does not run with, before the upload.
+
+    Raises:
+        ValueError: If `fit_mode="fit_with_cache"` is combined with thinking mode.
+    """
+    if thinking and fit_mode == "fit_with_cache":
+        raise ValueError(
+            'fit_mode="fit_with_cache" is not compatible with thinking mode. '
+            "Disable thinking mode or use another fit_mode."
+        )
 
 
 def _fit_api_mode(api_mode: ApiMode, *, submit: bool, thinking: bool) -> ApiMode:
