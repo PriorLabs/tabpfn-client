@@ -7,10 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Added
-
-- TabPFN v4 runs in thinking mode: `thinking_mode=True` or `thinking_effort` with a v4 model no longer raises `ValueError`.
-
 ## [0.11.1] - 2026-11-30
 
 ### Added
