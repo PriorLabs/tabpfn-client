@@ -64,21 +64,21 @@ def model_version_from_path(
     return ModelVersion.V2
 
 
-def validate_text_handling(value: object) -> TextHandling:
+def validate_text_handling(value: object) -> TextHandling | None:
     """Reject unsupported text-processing presets before authentication or upload.
 
     Args:
-        value: Requested text-handling preset.
+        value: Requested text-handling preset, or None for the model's default.
 
     Returns:
         The value unchanged.
 
     Raises:
-        ValueError: If the value is neither "advanced" nor "simple".
+        ValueError: If the value is neither "advanced", "simple" nor None.
     """
-    if value not in ("advanced", "simple"):
-        raise ValueError("text_handling must be 'advanced' or 'simple'")
-    return value
+    if value is None or value in ("advanced", "simple"):
+        return value
+    raise ValueError("text_handling must be 'advanced', 'simple' or None")
 
 
 def row_weights_frame(

@@ -711,7 +711,7 @@ class ServiceClient(Singleton):
         api_mode: ApiMode = ApiMode.AUTO,
         client_options: ClientOptions | None = None,
         description: str | None = None,
-        text_handling: TextHandling = "advanced",
+        text_handling: TextHandling | None = None,
     ) -> UUID:
         """Same as ``fit_with_result``, returning only the fitted train set ID."""
         return cls.fit_with_result(
@@ -739,7 +739,7 @@ class ServiceClient(Singleton):
         api_mode: ApiMode = ApiMode.AUTO,
         client_options: ClientOptions | None = None,
         description: str | None = None,
-        text_handling: TextHandling = "advanced",
+        text_handling: TextHandling | None = None,
         wait: bool = True,
         row_weights: pd.DataFrame | None = None,
     ) -> FitResponse:
@@ -754,7 +754,8 @@ class ServiceClient(Singleton):
             api_mode: The API mode to use for the fit method: SYNC, ASYNC, or AUTO.
             client_options: Client specific options (e.g. timeout, headers).
             description: Description of the dataset and task for the server.
-            text_handling: Text-processing preset, ``"advanced"`` or ``"simple"``.
+            text_handling: Text-processing preset, ``"advanced"`` or ``"simple"``;
+                None lets the server apply the model's default.
             wait: Whether to poll the server until the fit completes. When
                 False, return as soon as the server answers the fit request,
                 which in ASYNC mode is right after it accepted the job; the
@@ -797,9 +798,7 @@ class ServiceClient(Singleton):
                     train_set_upload_id=train_set_upload_id,
                     task_config=task_config,
                     tabpfn_systems=tabpfn_systems_,
-                    text_handling=None
-                    if text_handling == "advanced"
-                    else text_handling,
+                    text_handling=text_handling,
                     thinking_config=thinking_config,
                 ),
                 timeout=client_options.timeout,
@@ -817,9 +816,7 @@ class ServiceClient(Singleton):
                     train_set_upload_id=train_set_upload_id,
                     task_config=task_config,
                     tabpfn_systems=tabpfn_systems_,
-                    text_handling=None
-                    if text_handling == "advanced"
-                    else text_handling,
+                    text_handling=text_handling,
                     thinking_config=thinking_config,
                 ),
                 timeout=client_options.timeout,
@@ -1308,7 +1305,7 @@ class ServiceClient(Singleton):
         fold_ids: list[list[int]],
         task_config: ClassifierConfig | RegressorConfig,
         tabpfn_systems: list[TabPFNSystem],
-        text_handling: TextHandling = "advanced",
+        text_handling: TextHandling | None = None,
         api_mode: ApiMode = ApiMode.AUTO,
         client_options: ClientOptions | None = None,
         wait: bool = True,
@@ -1332,7 +1329,8 @@ class ServiceClient(Singleton):
                 whose predict parameters say what each fold predicts.
             tabpfn_systems: The systems to use, as for a fit. Thinking is not
                 supported.
-            text_handling: Text-processing preset, `"advanced"` or `"simple"`.
+            text_handling: Text-processing preset, `"advanced"` or `"simple"`;
+                None lets the server apply the model's default.
             api_mode: The API mode to use: SYNC, ASYNC, or AUTO.
             client_options: Client specific options (e.g. timeout, headers).
             wait: Whether to poll the server until the job completes. When
@@ -1377,7 +1375,7 @@ class ServiceClient(Singleton):
         req = SubmitCrossValidateRequest(
             task_config=task_config,
             tabpfn_systems=list(tabpfn_systems),
-            text_handling=None if text_handling == "advanced" else text_handling,
+            text_handling=text_handling,
             train_set_upload_id=train_set_upload_id,
             fold_ids_upload_id=fold_ids_upload_id,
             fold_sizes=fold_sizes,
@@ -1394,7 +1392,7 @@ class ServiceClient(Singleton):
         task_config: ClassifierConfig | RegressorConfig,
         tabpfn_systems: list[TabPFNSystem],
         categorical_features_indices: list[list[int] | None] | None = None,
-        text_handling: TextHandling = "advanced",
+        text_handling: TextHandling | None = None,
         api_mode: ApiMode = ApiMode.AUTO,
         client_options: ClientOptions | None = None,
         wait: bool = True,
@@ -1419,7 +1417,8 @@ class ServiceClient(Singleton):
                 supported.
             categorical_features_indices: Per split, the categorical columns of
                 its `X`; None for a split keeps `task_config`'s.
-            text_handling: Text-processing preset, `"advanced"` or `"simple"`.
+            text_handling: Text-processing preset, `"advanced"` or `"simple"`;
+                None lets the server apply the model's default.
             api_mode: The API mode to use: SYNC, ASYNC, or AUTO.
             client_options: Client specific options (e.g. timeout, headers).
             wait: Whether to poll the server until the job completes.
@@ -1502,7 +1501,7 @@ class ServiceClient(Singleton):
         req = SubmitCrossValidateRequest(
             task_config=task_config,
             tabpfn_systems=list(tabpfn_systems),
-            text_handling=None if text_handling == "advanced" else text_handling,
+            text_handling=text_handling,
             splits=[
                 CrossValidateUploadSplit(
                     train_set_upload_id=upload_id,
