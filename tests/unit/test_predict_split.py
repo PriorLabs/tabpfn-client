@@ -31,8 +31,8 @@ from tests.unit.test_tabpfn_classifier import _api_settings_payload
 N_TRAIN_ROWS = 10
 
 
-def _settings(max_size_bytes: int = 100_000_000, **limits: int) -> GetSettingsResponse:
-    payload = _api_settings_payload(max_size_bytes=max_size_bytes)
+def _settings(**limits: int) -> GetSettingsResponse:
+    payload = _api_settings_payload()
     for limit in [payload["max_model_limit"], *payload["model_limits"].values()]:
         limit.update(limits)
     return GetSettingsResponse.model_validate(payload)
