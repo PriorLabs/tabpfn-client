@@ -1165,7 +1165,6 @@ class TabPFNClassifier(
 
         # NOTE: Always resolve, do not re-assign to self.thinking_mode, user could change effort.
         thinking_mode = _resolve_thinking_mode(self.thinking_mode, self.thinking_effort)
-        _validate_model_options(tabpfn_config.model_path, thinking=thinking_mode)
         validate_train_set(
             X, y, model_path=tabpfn_config.model_path, thinking=thinking_mode
         )
@@ -2087,7 +2086,6 @@ class TabPFNRegressor(
         tabpfn_config = self._get_tabpfn_config()
 
         thinking_mode = _resolve_thinking_mode(self.thinking_mode, self.thinking_effort)
-        _validate_model_options(tabpfn_config.model_path, thinking=thinking_mode)
         validate_train_set(
             X, y, model_path=tabpfn_config.model_path, thinking=thinking_mode
         )
@@ -3041,32 +3039,6 @@ def _resolve_thinking_mode(enabled: bool, effort: str | None = None) -> bool:
     if effort:
         return True
     return False
-
-
-def _is_v4(model_path: str | None) -> bool:
-    """Whether `model_path` names a TabPFN v4 model rather than the server default."""
-    if model_path in _AUTO_MODEL_PATH_ALIASES:
-        return False
-    return model_version_from_path(model_path, ()) == ModelVersion.V4
-
-
-def _validate_model_options(model_path: str | None, *, thinking: bool) -> None:
-    """Reject options the chosen model does not support, before the upload.
-
-    Args:
-        model_path: The model the fit runs with.
-        thinking: Whether the fit runs in thinking mode.
-
-    Raises:
-        ValueError: If a TabPFN v4 model is combined with thinking mode.
-    """
-    if not _is_v4(model_path):
-        return
-    if thinking:
-        raise ValueError(
-            "TabPFN v4 does not support thinking mode yet. Disable thinking mode, "
-            "or use another model version."
-        )
 
 
 def _fit_api_mode(api_mode: ApiMode, *, submit: bool, thinking: bool) -> ApiMode:
