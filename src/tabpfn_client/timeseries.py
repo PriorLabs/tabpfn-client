@@ -12,12 +12,10 @@ and a job whose tables break a rule fails with a parse or validation error.
 from __future__ import annotations
 
 import io
-import logging
 from dataclasses import dataclass
 from typing import Annotated, Any, Literal, Sequence, Union
 from uuid import UUID
 
-import backoff
 import httpx
 import pandas as pd
 from pydantic import (
@@ -26,31 +24,25 @@ from pydantic import (
     BaseModel,
     Field,
     RootModel,
-    ValidationError,
 )
 from typing_extensions import assert_never
 
 from tabpfn_client.api_models import FileInfo, FileUploadInfo, ForecastLimits
 from tabpfn_client.client import (
     _MAX_POLL_TIMEOUT_SECS,
+    _STREAMED_POLL_ERRORS,
     ServiceClient,
-    _malformed_poll_body,
-    _on_backoff,
-    _on_giveup,
+    _retry_unsent,
+    _serialize_to_parquet,
 )
 from tabpfn_client.config import init
 from tabpfn_client.errors import (
-    CappedRetryableServerError,
-    EmptyResponseError,
     InvalidSeriesError,
-    RetryableServerError,
     TimeSeriesInputParseError,
     TimeSeriesInputValidationError,
     TimeSeriesJobFailedError,
 )
 from tabpfn_client.options import get_opts
-
-logger = logging.getLogger(__name__)
 
 __all__ = ["ForecastMetadata", "ForecastResult", "forecast"]
 
@@ -100,6 +92,11 @@ class _JobSpec(BaseModel):
     n_items: int
     columns: _ColumnRoles
     task: _ForecastTask
+
+
+class _PrepareUploadRequest(BaseModel):
+    series_info: FileInfo
+    known_covariates_info: FileInfo | None
 
 
 class _PrepareUploadResponse(BaseModel):
@@ -456,24 +453,12 @@ def _check_unique_columns(table: pd.DataFrame, *, label: str) -> None:
 
 
 def _parquet(table: pd.DataFrame) -> bytes:
-    buf = io.BytesIO()
-    # Snappy, pandas' default: the server reads snappy or uncompressed parquet only.
-    table.to_parquet(buf, index=False, compression="snappy")
-    return buf.getvalue()
+    # The server reads snappy or uncompressed parquet only.
+    data, _ = _serialize_to_parquet(table, compression="snappy")
+    return data
 
 
-# A job-creating POST is retried only when the connection failed: then the server got
-# nothing. A later error may come after the server started the job, and it has no
-# dedup, so a retry could run the job twice.
-@backoff.on_exception(
-    backoff.constant,
-    (httpx.ConnectError, httpx.ConnectTimeout),
-    max_tries=2,
-    interval=0,
-    logger=logger,
-    on_backoff=_on_backoff,
-    on_giveup=_on_giveup,
-)
+@_retry_unsent
 def _post(path: str, **kwargs: Any) -> httpx.Response:
     return ServiceClient.httpx_client.post(path, **kwargs)
 
@@ -539,10 +524,15 @@ def _failure(res: httpx.Response, error: _ErrorBody) -> Exception:
 
 def _upload(series: bytes, *, known_covariates: bytes | None) -> UUID:
     """Write the tables to signed URLs, and return the job they are for."""
-    request = {"series_info": _file_info(series)}
-    if known_covariates is not None:
-        request["known_covariates_info"] = _file_info(known_covariates)
-    res = _post(_PREPARE_UPLOAD_PATH, json=request)
+    request = _PrepareUploadRequest(
+        series_info=_file_info(series),
+        known_covariates_info=None
+        if known_covariates is None
+        else _file_info(known_covariates),
+    )
+    res = _post(
+        _PREPARE_UPLOAD_PATH, json=request.model_dump(mode="json", exclude_none=True)
+    )
     resp = ServiceClient._validate_response(
         res,
         "prepare_upload",
@@ -556,22 +546,19 @@ def _upload(series: bytes, *, known_covariates: bytes | None) -> UUID:
             raise _failure(res, resp)
         case _:
             assert_never(resp)
-    ServiceClient._upload_to_gcs("series", series, up.series_info)
+    files = [("series", series, up.series_info)]
     if known_covariates is not None:
         if up.known_covariates_info is None:
             raise RuntimeError(
                 "The server sent no upload URL for the known covariates table."
             )
-        ServiceClient._upload_to_gcs(
-            "known_covariates", known_covariates, up.known_covariates_info
-        )
+        files.append(("known_covariates", known_covariates, up.known_covariates_info))
+    ServiceClient._upload_files_to_gcs(files)
     return up.upload_id
 
 
-def _file_info(table: bytes) -> dict[str, object]:
-    return FileInfo(format="parquet", size_bytes=len(table)).model_dump(
-        mode="json", exclude_none=True
-    )
+def _file_info(table: bytes) -> FileInfo:
+    return FileInfo(format="parquet", size_bytes=len(table))
 
 
 def _result_of(job: _JobResult) -> ForecastResult:
@@ -629,12 +616,7 @@ def _wait_for_job(job: _JobPending) -> _JobResult:
         lambda: _get_job_result(job.job_id),
         lambda r: not isinstance(r.root, _JobPending),
         subject=f"forecast job {job.job_id}",
-        transient_errors=(
-            httpx.NetworkError,
-            httpx.TimeoutException,
-            RetryableServerError,
-        ),
-        capped_errors=(CappedRetryableServerError, httpx.RemoteProtocolError),
+        errors=_STREAMED_POLL_ERRORS,
         first_poll_delay_secs=job.retry_in_secs,
     )
     return resp.root
@@ -644,15 +626,6 @@ def _get_job_result(job_id: UUID) -> _JobResultResponse:
     res = ServiceClient.httpx_client.post(
         _JOB_RESULT_PATH, json={"job_id": str(job_id)}, timeout=_MAX_POLL_TIMEOUT_SECS
     )
-    if res.status_code in (429, 500):
-        raise CappedRetryableServerError(
-            f"Fail to call get_job_result: [HTTP {res.status_code}] {res.text}."
-        )
-    try:
-        return ServiceClient._validate_response(
-            res, "get_job_result", success_model=_JobResultResponse
-        )
-    except EmptyResponseError as exc:
-        raise CappedRetryableServerError(str(exc)) from exc
-    except ValidationError as exc:
-        raise _malformed_poll_body("get_job_result", exc) from exc
+    return ServiceClient._validate_poll_response(
+        res, "get_job_result", success_model=_JobResultResponse
+    )
