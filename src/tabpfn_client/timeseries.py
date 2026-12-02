@@ -30,7 +30,7 @@ from typing_extensions import assert_never
 from tabpfn_client.api_models import FileInfo, FileUploadInfo, ForecastLimits
 from tabpfn_client.client import (
     _MAX_POLL_TIMEOUT_SECS,
-    _STREAMED_POLL_ERRORS,
+    _POLL_ERRORS,
     ServiceClient,
     _retry_unsent,
     _serialize_to_parquet,
@@ -607,16 +607,16 @@ def _wait_for_job(job: _JobPending) -> _JobResult:
     The first poll comes after the job's `retry_in_secs`, and each later one after
     the hint of the answer before it.
 
-    Poll errors are classified as for a prediction: 408, 502, 503, 504 and network
-    errors are retried until the poll timeout; 429, 500, an empty or malformed body
-    and a response cut off mid-body up to 3 times in a row; anything else, such as
-    an unknown job (404), raises at once.
+    Poll errors are classified as for a fit: 408, 502, 503, 504, network errors and a
+    response cut off mid-body are retried until the poll timeout; 429, 500 and an
+    empty or malformed body up to 3 times in a row; anything else, such as an unknown
+    job (404), raises at once.
     """
     resp = ServiceClient._poll_until_done(
         lambda: _get_job_result(job.job_id),
         lambda r: not isinstance(r.root, _JobPending),
         subject=f"forecast job {job.job_id}",
-        errors=_STREAMED_POLL_ERRORS,
+        errors=_POLL_ERRORS,
         first_poll_delay_secs=job.retry_in_secs,
     )
     return resp.root
