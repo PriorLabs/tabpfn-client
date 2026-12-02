@@ -12,10 +12,12 @@ and a job whose tables break a rule fails with a parse or validation error.
 from __future__ import annotations
 
 import io
+import logging
 from dataclasses import dataclass
-from typing import Annotated, Literal, Sequence, Union
+from typing import Annotated, Any, Literal, Sequence, Union
 from uuid import UUID
 
+import backoff
 import httpx
 import pandas as pd
 from pydantic import (
@@ -33,6 +35,8 @@ from tabpfn_client.client import (
     _MAX_POLL_TIMEOUT_SECS,
     ServiceClient,
     _malformed_poll_body,
+    _on_backoff,
+    _on_giveup,
 )
 from tabpfn_client.config import init
 from tabpfn_client.errors import (
@@ -45,6 +49,8 @@ from tabpfn_client.errors import (
     TimeSeriesJobFailedError,
 )
 from tabpfn_client.options import get_opts
+
+logger = logging.getLogger(__name__)
 
 __all__ = ["ForecastMetadata", "ForecastResult", "forecast"]
 
@@ -456,6 +462,22 @@ def _parquet(table: pd.DataFrame) -> bytes:
     return buf.getvalue()
 
 
+# A job-creating POST is retried only when the connection failed: then the server got
+# nothing. A later error may come after the server started the job, and it has no
+# dedup, so a retry could run the job twice.
+@backoff.on_exception(
+    backoff.constant,
+    (httpx.ConnectError, httpx.ConnectTimeout),
+    max_tries=2,
+    interval=0,
+    logger=logger,
+    on_backoff=_on_backoff,
+    on_giveup=_on_giveup,
+)
+def _post(path: str, **kwargs: Any) -> httpx.Response:
+    return ServiceClient.httpx_client.post(path, **kwargs)
+
+
 def _start(
     spec: _JobSpec,
     series: bytes,
@@ -476,10 +498,10 @@ def _start(
                 known_covariates,
                 "application/vnd.apache.parquet",
             )
-        res = ServiceClient.httpx_client.post(_FORECAST_PATH, data=data, files=files)
+        res = _post(_FORECAST_PATH, data=data, files=files)
     else:
         data["upload_id"] = str(_upload(series, known_covariates=known_covariates))
-        res = ServiceClient.httpx_client.post(_FORECAST_PATH, data=data)
+        res = _post(_FORECAST_PATH, data=data)
     resp = ServiceClient._validate_response(
         res,
         "forecast",
@@ -520,7 +542,7 @@ def _upload(series: bytes, *, known_covariates: bytes | None) -> UUID:
     request = {"series_info": _file_info(series)}
     if known_covariates is not None:
         request["known_covariates_info"] = _file_info(known_covariates)
-    res = ServiceClient.httpx_client.post(_PREPARE_UPLOAD_PATH, json=request)
+    res = _post(_PREPARE_UPLOAD_PATH, json=request)
     resp = ServiceClient._validate_response(
         res,
         "prepare_upload",
