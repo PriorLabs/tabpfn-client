@@ -505,6 +505,20 @@ class TestSyncForecast:
 
         assert _spec(route)["task"] == {"task": "forecast", "horizon": HORIZON}
 
+    def test_a_string_names_one_column(self, router):
+        route = router.post("/forecast/forecast").respond(200, json=_inline())
+
+        _forecast_with_covariates(
+            target_columns="y",
+            past_covariate_columns="price",
+            static_covariate_columns="region",
+        )
+
+        columns = _spec(route)["columns"]
+        assert columns["targets"] == ["y"]
+        assert columns["past_covariates"] == ["price"]
+        assert columns["static_covariates"] == ["region"]
+
     def test_sends_every_covariate_kind_and_both_tables(self, router):
         route = router.post("/forecast/forecast").respond(200, json=_inline())
 

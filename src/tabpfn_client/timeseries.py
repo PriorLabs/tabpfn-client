@@ -206,9 +206,9 @@ def forecast(
     freq: str | None = None,
     id_column: str = "item_id",
     timestamp_column: str = "timestamp",
-    target_columns: Sequence[str] = ("target",),
-    past_covariate_columns: Sequence[str] = (),
-    static_covariate_columns: Sequence[str] = (),
+    target_columns: str | Sequence[str] = ("target",),
+    past_covariate_columns: str | Sequence[str] = (),
+    static_covariate_columns: str | Sequence[str] = (),
     known_covariates: pd.DataFrame | None = None,
     quantiles: Sequence[float] | None = None,
 ) -> ForecastResult:
@@ -224,9 +224,11 @@ def forecast(
             infers it from the timestamps of the first items of `series`.
         id_column: Column that names the item.
         timestamp_column: Column with the timestamps.
-        target_columns: Columns to forecast.
+        target_columns: Columns to forecast. A string names one column.
         past_covariate_columns: Columns of `series` known for the history only.
+            A string names one column.
         static_covariate_columns: Columns of `series` with one value per item.
+            A string names one column.
         known_covariates: Table of the id column, the timestamp column and the
             known covariates, with `horizon` rows per item right after its last
             row in `series`. Its other columns are the known covariates, and
@@ -263,10 +265,10 @@ def forecast(
     columns = _ColumnRoles(
         id=id_column,
         timestamp=timestamp_column,
-        targets=list(target_columns),
-        past_covariates=list(past_covariate_columns),
+        targets=_column_names(target_columns),
+        past_covariates=_column_names(past_covariate_columns),
         known_covariates=known_covariate_columns,
-        static_covariates=list(static_covariate_columns),
+        static_covariates=_column_names(static_covariate_columns),
     )
     task = _ForecastTask(
         horizon=horizon, quantiles=None if quantiles is None else list(quantiles)
@@ -289,6 +291,15 @@ def forecast(
         limits=limits,
     )
     return _result_of(job)
+
+
+def _column_names(names: str | Sequence[str]) -> list[str]:
+    # A string is a sequence too, so without this "sales" would be five columns.
+    match names:
+        case str():
+            return [names]
+        case _:
+            return list(names)
 
 
 # -- Structure checks. --
