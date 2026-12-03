@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.3] - 2026-12-03
+
+### Added
+
+- `tabpfn_client.timeseries.forecast()` forecasts time series through the TabPFN API, with optional past, known and static covariates. ([#467](https://github.com/PriorLabs/tabpfn-client/pull/467))
+
+
 ## [0.11.2] - 2026-12-01
 
 ### Added
