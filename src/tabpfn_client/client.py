@@ -30,6 +30,8 @@ from typing import (
     cast,
     Mapping,
     NoReturn,
+    Protocol,
+    Sequence,
     TypeAlias,
 )
 from typing_extensions import (
@@ -174,6 +176,67 @@ def _on_giveup(details: Mapping[str, Any]):
         f"Giving up. Exception: {details['exception']}"
     )
     logger.error(message)
+
+
+# For a request that creates a job. The server has no dedup, so retry only errors
+# that prove the request never reached it: a retry after a lost response, or even a
+# 503 that came after the job completed, could run and bill the job twice.
+_retry_unsent = backoff.on_exception(
+    backoff.constant,
+    (httpx.ConnectError, httpx.ConnectTimeout),
+    max_tries=2,
+    interval=0,
+    logger=logger,
+    on_backoff=_on_backoff,
+    on_giveup=_on_giveup,
+)
+
+# For a signed-URL upload or download, which is safe to repeat.
+_retry_storage = backoff.on_exception(
+    backoff.constant,
+    (
+        httpx.ConnectError,
+        httpx.TimeoutException,
+        httpx.RemoteProtocolError,
+        RetryableServerError,
+    ),
+    max_tries=2,
+    interval=1,
+    logger=logger,
+    on_backoff=_on_backoff,
+    on_giveup=_on_giveup,
+)
+
+
+@dataclass(frozen=True)
+class _PollErrors:
+    """How `_poll_until_done` treats the errors of one poll.
+
+    Attributes:
+        transient: Errors that are logged and retried until the deadline.
+        capped: Errors that are logged and retried up to 3 times in a row.
+    """
+
+    transient: tuple[type[Exception], ...]
+    capped: tuple[type[Exception], ...]
+
+
+_POLL_ERRORS = _PollErrors(
+    transient=(
+        httpx.NetworkError,
+        httpx.TimeoutException,
+        httpx.RemoteProtocolError,
+        RetryableServerError,
+    ),
+    capped=(CappedRetryableServerError,),
+)
+
+# For a poll whose answer streams. A response cut off mid-body is capped rather than
+# transient: the server cuts it when it fails after starting it, as on a late 404.
+_STREAMED_POLL_ERRORS = _PollErrors(
+    transient=(httpx.NetworkError, httpx.TimeoutException, RetryableServerError),
+    capped=(CappedRetryableServerError, httpx.RemoteProtocolError),
+)
 
 
 def _contains_none(value: Any) -> bool:
@@ -441,14 +504,16 @@ def _fold_sizes(fold_ids: list[list[int]], num_rows: int) -> list[list[int]]:
     return sizes
 
 
-def _serialize_to_parquet(df: pd.DataFrame) -> tuple[bytes, str]:
-    """Serialize ``df`` to zstd-compressed parquet.
+def _serialize_to_parquet(
+    df: pd.DataFrame, *, compression: Literal["zstd", "snappy"] = "zstd"
+) -> tuple[bytes, str]:
+    """Serialize ``df`` to compressed parquet.
 
     Returns:
         The parquet bytes and their base64-encoded CRC32C checksum.
     """
     buf = io.BytesIO()
-    df.to_parquet(buf, index=False, compression="zstd")
+    df.to_parquet(buf, index=False, compression=compression)
     parquet_bytes = buf.getvalue()
     crc32c_b64 = _get_crc32c_hash(parquet_bytes)
     return parquet_bytes, crc32c_b64
@@ -456,12 +521,18 @@ def _serialize_to_parquet(df: pd.DataFrame) -> tuple[bytes, str]:
 
 SuccessT = TypeVar("SuccessT", bound=BaseModel)
 ErrorT = TypeVar("ErrorT", bound=BaseModel, default=Never)
-_PollResponseT = TypeVar(
-    "_PollResponseT",
-    GetFitStatusResponse,
-    GetPredictResultResponse,
-    GetCrossValidateResultResponse,
-)
+
+
+class _PollResponse(Protocol):
+    """A poll answer, with the server's hint for when to poll again."""
+
+    @property
+    def retry_in_secs(self) -> float | None:
+        """Seconds to wait before the next poll, or None for no hint."""
+        ...
+
+
+_PollResponseT = TypeVar("_PollResponseT", bound=_PollResponse)
 
 # Floor for the server's `retry_in_secs` polling hint — defensive: a zero or
 # negative value must neither busy-poll the endpoint nor crash `time.sleep`.
@@ -965,18 +1036,7 @@ class ServiceClient(Singleton):
                         "`label_reliability`."
                     )
                 files.append(("row_weights", w_bytes, prepare_resp.row_weights_info))
-            with ThreadPoolExecutor(max_workers=len(files)) as pool:
-                futures = [
-                    pool.submit(cls._upload_to_gcs, name, data, info)
-                    for name, data, info in files
-                ]
-                try:
-                    for future in as_completed(futures):
-                        future.result()
-                except Exception:
-                    for f in futures:
-                        f.cancel()
-                    raise
+            cls._upload_files_to_gcs(files)
         return prepare_resp.train_set_upload_id
 
     @classmethod
@@ -1053,13 +1113,7 @@ class ServiceClient(Singleton):
             ),
             is_done,
             subject=f"fit {fitted_train_set_id}",
-            transient_errors=(
-                httpx.NetworkError,
-                httpx.TimeoutException,
-                httpx.RemoteProtocolError,
-                RetryableServerError,
-            ),
-            capped_errors=(CappedRetryableServerError,),
+            errors=_POLL_ERRORS,
         )
 
     @classmethod
@@ -1069,8 +1123,7 @@ class ServiceClient(Singleton):
         is_done: Callable[[_PollResponseT], bool],
         *,
         subject: str,
-        transient_errors: tuple[type[Exception], ...],
-        capped_errors: tuple[type[Exception], ...],
+        errors: _PollErrors,
         first_poll_delay_secs: float = 0.0,
     ) -> _PollResponseT:
         """Poll until a response ends the wait, and return that response.
@@ -1093,10 +1146,7 @@ class ServiceClient(Singleton):
             is_done: Whether a response ends the wait. It raises for one that
                 ends the wait in failure.
             subject: What is polled, such as ``"fit <id>"``, for messages.
-            transient_errors: Poll errors that are logged and retried until
-                the deadline.
-            capped_errors: Poll errors that are logged and retried up to 3
-                times in a row.
+            errors: How to treat the errors of one poll.
             first_poll_delay_secs: Seconds to wait before the first poll.
 
         Returns:
@@ -1129,14 +1179,14 @@ class ServiceClient(Singleton):
         while True:
             try:
                 response = fetch()
-            except transient_errors as exc:
+            except errors.transient as exc:
                 last_error = exc
                 consecutive_capped_errors = 0
                 logger.warning(
                     f"Transient error while polling status of {subject}, "
                     f"retrying until the poll deadline: {exc}"
                 )
-            except capped_errors as exc:
+            except errors.capped as exc:
                 consecutive_capped_errors += 1
                 if consecutive_capped_errors > max_consecutive_capped_errors:
                     # As a RuntimeError, like every other error that ends a
@@ -1206,45 +1256,18 @@ class ServiceClient(Singleton):
             timeout=timeout,
             headers=headers,
         )
-        # We don't retry 429s and 500s (see _raise_http_error() when validating
-        # the response). In this case because the error is decoupled from the
-        # underlying job status, we allow a few retries up to a max of 3 consecutive
-        # capped retryable errors.
-        if res.status_code in (429, 500):
-            raise CappedRetryableServerError(
-                f"Fail to call get_fit_status: [HTTP {res.status_code}] {res.text}."
-            )
-        try:
-            status_resp = cls._validate_response(
-                res,
-                "get_fit_status",
-                success_model=GetFitStatusResponse,
-                error_models={404: NotFoundErrorResponse},
-            )
-        except EmptyResponseError as exc:
-            raise CappedRetryableServerError(str(exc)) from exc
-        except ValidationError as exc:
-            raise _malformed_poll_body("get_fit_status", exc) from exc
+        status_resp = cls._validate_poll_response(
+            res,
+            "get_fit_status",
+            success_model=GetFitStatusResponse,
+            error_models={404: NotFoundErrorResponse},
+        )
         if isinstance(status_resp, NotFoundErrorResponse):
             raise _fitted_model_not_found(req.fitted_train_set_id, status_resp)
         return status_resp
 
     @classmethod
-    # Every fit call creates a new fit job, no dedup logic exists on the server.
-    # We want to be careful with retries here, we then just retry on
-    # errors that we can be confident prevented a job to be enqueued.
-    @backoff.on_exception(
-        backoff.constant,
-        (
-            httpx.ConnectError,
-            httpx.ConnectTimeout,
-        ),
-        max_tries=2,
-        interval=0,
-        logger=logger,
-        on_backoff=_on_backoff,
-        on_giveup=_on_giveup,
-    )
+    @_retry_unsent
     def _submit_fit_job(
         cls,
         req: SubmitFitJobRequest,
@@ -1265,21 +1288,7 @@ class ServiceClient(Singleton):
         )
 
     @classmethod
-    # Every fit call creates a new fit job, and the server has no dedup logic,
-    # so retry only errors that prove the request never reached it: a retry
-    # after a lost response or a 503 could fit, and bill, twice.
-    @backoff.on_exception(
-        backoff.constant,
-        (
-            httpx.ConnectError,
-            httpx.ConnectTimeout,
-        ),
-        max_tries=2,
-        interval=0,
-        logger=logger,
-        on_backoff=_on_backoff,
-        on_giveup=_on_giveup,
-    )
+    @_retry_unsent
     def _fit(
         cls,
         req: FitRequest,
@@ -1601,13 +1610,7 @@ class ServiceClient(Singleton):
                 ),
                 is_done,
                 subject=f"cross-validation job {cv_job_id}",
-                transient_errors=(
-                    httpx.NetworkError,
-                    httpx.TimeoutException,
-                    httpx.RemoteProtocolError,
-                    RetryableServerError,
-                ),
-                capped_errors=(CappedRetryableServerError,),
+                errors=_POLL_ERRORS,
                 first_poll_delay_secs=first_poll_delay_secs,
             )
         except CrossValidateFailedError:
@@ -1667,24 +1670,14 @@ class ServiceClient(Singleton):
             timeout=timeout,
             headers=headers,
         )
-        if res.status_code in (429, 500):
-            raise CappedRetryableServerError(
-                "Fail to call get_cross_validate_result: "
-                f"[HTTP {res.status_code}] {res.text}."
-            )
         if cls._is_route_missing(res):
             raise RuntimeError(_NO_CROSS_VALIDATE)
-        try:
-            resp = cls._validate_response(
-                res,
-                "get_cross_validate_result",
-                success_model=GetCrossValidateResultResponse,
-                error_models={404: NotFoundErrorResponse},
-            )
-        except EmptyResponseError as exc:
-            raise CappedRetryableServerError(str(exc)) from exc
-        except ValidationError as exc:
-            raise _malformed_poll_body("get_cross_validate_result", exc) from exc
+        resp = cls._validate_poll_response(
+            res,
+            "get_cross_validate_result",
+            success_model=GetCrossValidateResultResponse,
+            error_models={404: NotFoundErrorResponse},
+        )
         if isinstance(resp, NotFoundErrorResponse):
             raise CrossValidateFailedError(
                 f"The server does not have cross-validation job {req.cv_job_id}: "
@@ -1694,20 +1687,7 @@ class ServiceClient(Singleton):
         return resp
 
     @classmethod
-    # Every submit creates a new job and the server has no dedup logic, so
-    # retry only errors that prove the request never reached it.
-    @backoff.on_exception(
-        backoff.constant,
-        (
-            httpx.ConnectError,
-            httpx.ConnectTimeout,
-        ),
-        max_tries=2,
-        interval=0,
-        logger=logger,
-        on_backoff=_on_backoff,
-        on_giveup=_on_giveup,
-    )
+    @_retry_unsent
     def _submit_cross_validate_job(
         cls,
         req: SubmitCrossValidateRequest,
@@ -1734,19 +1714,7 @@ class ServiceClient(Singleton):
         )
 
     @classmethod
-    # As for a submit: every request creates a new job.
-    @backoff.on_exception(
-        backoff.constant,
-        (
-            httpx.ConnectError,
-            httpx.ConnectTimeout,
-        ),
-        max_tries=2,
-        interval=0,
-        logger=logger,
-        on_backoff=_on_backoff,
-        on_giveup=_on_giveup,
-    )
+    @_retry_unsent
     def _cross_validate(
         cls,
         req: SubmitCrossValidateRequest,
@@ -1781,33 +1749,25 @@ class ServiceClient(Singleton):
         return resp
 
     @classmethod
-    @backoff.on_exception(
-        backoff.constant,
-        (
-            httpx.ConnectError,
-            httpx.TimeoutException,
-            httpx.ReadTimeout,
-            httpx.RemoteProtocolError,
-            RetryableServerError,
-        ),
-        max_tries=2,
-        interval=1,
-        logger=logger,
-        on_backoff=_on_backoff,
-        on_giveup=_on_giveup,
-    )
     def _download_parquet(cls, uri: str, timeout: float) -> pd.DataFrame:
         """Download a parquet file from a signed URL."""
+        return pd.read_parquet(io.BytesIO(cls._storage_get(uri, timeout=timeout)))
+
+    @classmethod
+    @_retry_storage
+    def _storage_get(cls, uri: str, *, timeout: float) -> bytes:
+        """Download the body at a signed URL."""
         resp = cls.storage_client.get(uri, timeout=timeout)
         if resp.status_code in _RETRYABLE_STORAGE_STATUSES:
             raise RetryableServerError(
-                f"Download failed: {resp.status_code} {resp.text}"
+                f"Signed-URL download failed: {resp.status_code} {resp.text}"
             )
         if resp.status_code != 200:
             raise RuntimeError(
-                f"Download permanently failed: {resp.status_code} {resp.text}"
+                f"Signed-URL download permanently failed: {resp.status_code} "
+                f"{resp.text}"
             )
-        return pd.read_parquet(io.BytesIO(resp.content))
+        return resp.content
 
     @classmethod
     def predict(
@@ -2481,14 +2441,7 @@ class ServiceClient(Singleton):
             lambda: cls._get_predict_result(req=req, timeout=timeout, headers=headers),
             is_done,
             subject=f"prediction {fitted_test_set_id}",
-            transient_errors=(
-                httpx.NetworkError,
-                httpx.TimeoutException,
-                RetryableServerError,
-            ),
-            # A response cut off mid-body is capped rather than transient: the
-            # server cuts it when it fails after starting it, as on a late 404.
-            capped_errors=(CappedRetryableServerError, httpx.RemoteProtocolError),
+            errors=_STREAMED_POLL_ERRORS,
             first_poll_delay_secs=first_poll_delay_secs,
         )
 
@@ -2521,12 +2474,6 @@ class ServiceClient(Singleton):
             timeout=timeout,
             headers=headers,
         )
-        # As for fit statuses, these errors are decoupled from the prediction
-        # itself, so the poll loop allows a few in a row.
-        if res.status_code in (429, 500):
-            raise CappedRetryableServerError(
-                f"Fail to call get_predict_result: [HTTP {res.status_code}] {res.text}."
-            )
         if cls._is_route_missing(res):
             raise RuntimeError(
                 f"Cannot wait for prediction {req.fitted_test_set_id}: this TabPFN "
@@ -2535,13 +2482,11 @@ class ServiceClient(Singleton):
                 "still complete it."
             )
         try:
-            return cls._validate_response(
+            return cls._validate_poll_response(
                 res, "get_predict_result", success_model=GetPredictResultResponse
             )
-        except EmptyResponseError as exc:
-            raise CappedRetryableServerError(str(exc)) from exc
-        except ValidationError as exc:
-            raise _malformed_poll_body("get_predict_result", exc) from exc
+        except CappedRetryableServerError:
+            raise
         except StreamedServerError as exc:
             # An error the server hit after its keepalive pings started is
             # classified by its status, exactly as a fast one.
@@ -2565,21 +2510,7 @@ class ServiceClient(Singleton):
             raise
 
     @classmethod
-    # Every submit creates a new predict job, no dedup logic exists on the
-    # server. We want to be careful with retries here, we then just retry on
-    # errors that we can be confident prevented a job to be enqueued.
-    @backoff.on_exception(
-        backoff.constant,
-        (
-            httpx.ConnectError,
-            httpx.ConnectTimeout,
-        ),
-        max_tries=2,
-        interval=0,
-        logger=logger,
-        on_backoff=_on_backoff,
-        on_giveup=_on_giveup,
-    )
+    @_retry_unsent
     def _submit_predict_job(
         cls,
         req: SubmitPredictJobRequest,
@@ -2621,21 +2552,7 @@ class ServiceClient(Singleton):
         return resp
 
     @classmethod
-    # Every predict creates a new predict job, as a submit does, so the same
-    # caution applies: even a 503 can come after the job completed, when the
-    # server cannot read the stored result.
-    @backoff.on_exception(
-        backoff.constant,
-        (
-            httpx.ConnectError,
-            httpx.ConnectTimeout,
-        ),
-        max_tries=2,
-        interval=0,
-        logger=logger,
-        on_backoff=_on_backoff,
-        on_giveup=_on_giveup,
-    )
+    @_retry_unsent
     def _predict(
         cls,
         req: PredictRequest | InlinePredictRequest,
@@ -2689,39 +2606,34 @@ class ServiceClient(Singleton):
                 return resp
 
     @classmethod
-    @backoff.on_exception(
-        backoff.constant,
-        (
-            httpx.ConnectError,
-            httpx.TimeoutException,
-            httpx.ReadTimeout,
-            httpx.RemoteProtocolError,
-            RetryableServerError,
-        ),
-        max_tries=2,
-        interval=1,
-        logger=logger,
-        on_backoff=_on_backoff,
-        on_giveup=_on_giveup,
-    )
     def _download_prediction(cls, uri: str, timeout: float) -> Prediction:
         """Download a prediction from a signed URL."""
-        resp = cls.storage_client.get(uri, timeout=timeout)
-        if resp.status_code in _RETRYABLE_STORAGE_STATUSES:
-            raise RetryableServerError(
-                f"Prediction download failed: {resp.status_code} {resp.text}"
-            )
-        if resp.status_code != 200:
-            raise RuntimeError(
-                f"Prediction download permanently failed: {resp.status_code} {resp.text}"
-            )
+        content = cls._storage_get(uri, timeout=timeout)
         try:
-            return resp.json()
+            return json.loads(content)
         except ValueError as e:
             raise RuntimeError(
                 "Prediction download returned a body that is not JSON: "
-                f"{resp.text[:200]!r}"
+                f"{content[:200].decode(errors='replace')!r}"
             ) from e
+
+    @classmethod
+    def _upload_files_to_gcs(
+        cls, files: Sequence[tuple[str, bytes, FileUploadInfo]]
+    ) -> None:
+        """Upload each `(dataset, data, info)` of `files`, in parallel."""
+        with ThreadPoolExecutor(max_workers=len(files)) as pool:
+            futures = [
+                pool.submit(cls._upload_to_gcs, name, data, info)
+                for name, data, info in files
+            ]
+            try:
+                for future in as_completed(futures):
+                    future.result()
+            except Exception:
+                for f in futures:
+                    f.cancel()
+                raise
 
     @classmethod
     def _upload_to_gcs(cls, dataset: str, data: bytes, info: FileUploadInfo) -> None:
@@ -2761,22 +2673,7 @@ class ServiceClient(Singleton):
                 future.result()
 
     @classmethod
-    @backoff.on_exception(
-        backoff.constant,
-        (
-            httpx.ConnectError,
-            httpx.TimeoutException,
-            httpx.ReadTimeout,
-            httpx.WriteTimeout,
-            httpx.RemoteProtocolError,
-            RetryableServerError,
-        ),
-        max_tries=2,
-        interval=1,
-        logger=logger,
-        on_backoff=_on_backoff,
-        on_giveup=_on_giveup,
-    )
+    @_retry_storage
     def _upload_single_chunk(
         cls,
         url: str,
@@ -2997,6 +2894,41 @@ class ServiceClient(Singleton):
 
         # Errors without expected schema.
         ServiceClient._raise_http_error(response, method_name, body, message)
+
+    @staticmethod
+    def _validate_poll_response(
+        response: httpx.Response,
+        method_name: str,
+        *,
+        success_model: type[SuccessT],
+        error_models: Mapping[int, type[ErrorT]] | None = None,
+    ) -> SuccessT | ErrorT:
+        """Parse the response of one status poll, as `_validate_response` does.
+
+        A 429 or 500 says nothing about the polled job, so it raises as capped,
+        which the poll loop retries a few times in a row, as it does an empty or a
+        malformed success body.
+
+        Raises:
+            CappedRetryableServerError: On HTTP 429 or 500, or an empty or
+                malformed success body.
+        """
+        if response.status_code in (429, 500):
+            raise CappedRetryableServerError(
+                f"Fail to call {method_name}: "
+                f"[HTTP {response.status_code}] {response.text}."
+            )
+        try:
+            return ServiceClient._validate_response(
+                response,
+                method_name,
+                success_model=success_model,
+                error_models=error_models,
+            )
+        except EmptyResponseError as exc:
+            raise CappedRetryableServerError(str(exc)) from exc
+        except ValidationError as exc:
+            raise _malformed_poll_body(method_name, exc) from exc
 
     @classmethod
     def try_connection(cls) -> bool:
