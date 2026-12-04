@@ -135,3 +135,52 @@ def row_weight_fields(row_weights: pd.DataFrame | None) -> dict[str, list[float]
     if row_weights is None:
         return {}
     return {str(name): row_weights[name].tolist() for name in row_weights.columns}
+
+
+def validate_group_columns(
+    X: Any,
+    *,
+    enabled: bool,
+    group_col: str | list[str] | None,
+    time_col: str | None,
+    group_time_col: str | None,
+) -> None:
+    """Check `group_col`, `time_col` and `group_time_col` against `X` and thinking mode.
+
+    The server reads these columns by name from the data passed to `fit` and to
+    `predict`, so `X` must be a DataFrame that holds them. `time_col` and
+    `group_time_col` need thinking mode.
+
+    Args:
+        X: The data the columns are read from.
+        enabled: Whether thinking mode is on.
+        group_col: Column or columns that identify groups of related rows.
+        time_col: Column that holds time.
+        group_time_col: Column that orders the rows within a group.
+
+    Raises:
+        ValueError: `time_col` or `group_time_col` is set without thinking mode, the
+            combination is invalid, `X` is not a DataFrame, or `X` lacks a named
+            column.
+    """
+    group_cols = [group_col] if isinstance(group_col, str) else list(group_col or [])
+    named = [*group_cols, *(c for c in (time_col, group_time_col) if c is not None)]
+    if not named:
+        return
+    if not enabled and (time_col is not None or group_time_col is not None):
+        raise ValueError(
+            "`time_col` and `group_time_col` are only supported in thinking mode. "
+            "Set `thinking_mode=True`."
+        )
+    if group_col is not None and time_col is not None:
+        raise ValueError("`group_col` and `time_col` cannot be combined.")
+    if group_time_col is not None and group_col is None:
+        raise ValueError("`group_time_col` requires `group_col`.")
+    if not isinstance(X, pd.DataFrame):
+        raise ValueError(
+            "`group_col`, `time_col` and `group_time_col` name columns, so X must be "
+            f"a pandas DataFrame; got {type(X).__name__}."
+        )
+    missing = [col for col in named if col not in X.columns]
+    if missing:
+        raise ValueError(f"X is missing the columns {missing}.")
