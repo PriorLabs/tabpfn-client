@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.4] - 2026-12-04
+
+### Added
+
+- `tabpfn_client.hosted` estimators run in thinking mode on a self-hosted endpoint that serves it, with `thinking_mode`, `thinking_effort`, `thinking_timeout_s`, `thinking_metric`, `group_col`, `time_col` and `group_time_col` as in the cloud estimators; `predict()` waits while the fit runs and reuses the fitted model on later calls. ([#490](https://github.com/PriorLabs/tabpfn-client/pull/490))
+
+
 ## [0.11.3] - 2026-12-03
 
 ### Added
