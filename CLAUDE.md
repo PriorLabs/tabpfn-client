@@ -1,5 +1,7 @@
 # CLAUDE.md
 
+**Using tabpfn-client to make predictions** (not changing this repository)? Read [`SKILL.md`](SKILL.md) instead. It covers the token and data consent, raw-data input with categorical columns, large datasets, cost, thinking mode and SHAP values.
+
 ## Docstrings
 
 Every public module, class, function and method in `src/` needs a Google-style
