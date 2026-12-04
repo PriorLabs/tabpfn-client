@@ -792,3 +792,365 @@ def test_fit_rejects_a_single_training_row(estimator_cls) -> None:
     est = estimator_cls(endpoint_url=URL)
     with pytest.raises(ValueError, match="at least 2 are required"):
         est.fit(X.iloc[:1], Y.iloc[:1])
+
+
+def _thinking_answer(
+    status: int, retry_after: Optional[str] = "10", model_id: Optional[str] = MID
+) -> httpx.Response:
+    """The thinking endpoint's answer while its fit runs."""
+    headers = {} if retry_after is None else {"Retry-After": retry_after}
+    body: Dict[str, Any] = {"detail": "fit runs"}
+    if model_id is not None:
+        body["model_id"] = model_id
+    return httpx.Response(status, json=body, headers=headers)
+
+
+THINKING_KEYS = {
+    "thinking_effort",
+    "thinking_timeout_s",
+    "thinking_metric",
+    "thinking_group_col",
+    "thinking_time_col",
+    "thinking_group_time_col",
+}
+X_GROUPED = X_COMPLETE.assign(patient=["p1", "p1", "p2", "p2"], visit=[1, 2, 1, 2])
+
+
+class TestThinking:
+    @pytest.mark.parametrize("payload_format", ["json", "parquet"])
+    def test_is_off_by_default(self, clock, payload_format):
+        recorder = Recorder(answers=[_thinking_answer(202)])
+        model = _classifier(recorder, payload_format=payload_format)
+        model.fit(X, Y)
+
+        # A 202 is not waited on without thinking: it has no prediction.
+        with pytest.raises(KeyError):
+            model.predict_proba(X.iloc[:2])
+        config = (
+            recorder.multipart()[0]
+            if payload_format == "parquet"
+            else recorder.json_body()
+        )
+        assert not THINKING_KEYS & set(config)
+        assert "tabpfn_systems" not in config
+        assert len(recorder.requests) == 1
+        assert clock.sleeps == []
+
+    def test_mode_alone_sends_medium(self):
+        recorder = Recorder()
+        model = _classifier(recorder, thinking_mode=True)
+        model.fit(X_COMPLETE, Y)
+        model.predict_proba(X_COMPLETE.iloc[:2])
+
+        body = recorder.json_body()
+        assert body["thinking_effort"] == "medium"
+        assert not (THINKING_KEYS - {"thinking_effort"}) & set(body)
+        # The endpoint's default systems stay; it ignores fit_mode in thinking.
+        assert "tabpfn_systems" not in body
+        assert "fit_mode" not in body["task_config"]["tabpfn_config"]
+
+    def test_effort_alone_turns_it_on(self):
+        recorder = Recorder(prediction=[1.5, 2.5])
+        model = _regressor(
+            recorder,
+            thinking_effort="max",
+            thinking_timeout_s=120.0,
+            thinking_metric="rmse",
+        )
+        model.fit(X_COMPLETE, pd.Series([1.0, 2.0, 3.0, 4.0]))
+        model.predict(X_COMPLETE.iloc[:2])
+
+        body = recorder.json_body()
+        assert body["thinking_effort"] == "max"
+        assert body["thinking_timeout_s"] == 120.0
+        assert body["thinking_metric"] == "rmse"
+
+    def test_thinking_system_alone_keeps_todays_behaviour(self, clock):
+        recorder = Recorder(model_id=MID)
+        model = _classifier(recorder, tabpfn_systems=["preprocessing", "thinking"])
+        model.fit(X_COMPLETE, Y)
+        model.predict_proba(X_COMPLETE.iloc[:2])
+        model.predict_proba(X_COMPLETE.iloc[:2])
+
+        first, second = recorder.bodies()
+        assert not THINKING_KEYS & set(first)
+        assert "X_train" in second
+
+    def test_structure_columns_travel_on_parquet(self):
+        recorder = Recorder()
+        model = _classifier(
+            recorder,
+            payload_format="parquet",
+            thinking_mode=True,
+            group_col=["patient"],
+            group_time_col="visit",
+        )
+        model.fit(X_GROUPED, Y)
+        model.predict_proba(X_GROUPED.iloc[:2])
+
+        config, frames = recorder.multipart()
+        assert config["thinking_group_col"] == ["patient"]
+        assert config["thinking_group_time_col"] == "visit"
+        assert "thinking_time_col" not in config
+        assert list(frames["x_train"].columns) == list(X_GROUPED.columns)
+
+    def test_time_col_travels_on_parquet(self):
+        recorder = Recorder()
+        model = _classifier(
+            recorder, payload_format="parquet", thinking_mode=True, time_col="visit"
+        )
+        model.fit(X_GROUPED, Y)
+        model.predict_proba(X_GROUPED.iloc[:2])
+
+        assert recorder.multipart()[0]["thinking_time_col"] == "visit"
+
+    @pytest.mark.parametrize(
+        "kwargs, X_fit, match",
+        [
+            ({"thinking_mode": True, "group_col": "patient"}, X_GROUPED, "parquet"),
+            (
+                {"payload_format": "parquet", "group_col": "patient"},
+                X_GROUPED,
+                "thinking",
+            ),
+            (
+                {"payload_format": "parquet", "thinking_mode": True, "group_col": "x"},
+                X_GROUPED,
+                "missing the columns",
+            ),
+            (
+                {
+                    "payload_format": "parquet",
+                    "thinking_mode": True,
+                    "group_col": "patient",
+                },
+                X_GROUPED.to_numpy(),
+                "DataFrame",
+            ),
+            (
+                {
+                    "payload_format": "parquet",
+                    "thinking_mode": True,
+                    "group_col": "patient",
+                    "time_col": "visit",
+                },
+                X_GROUPED,
+                "cannot be combined",
+            ),
+            (
+                {
+                    "payload_format": "parquet",
+                    "thinking_mode": True,
+                    "group_time_col": "visit",
+                },
+                X_GROUPED,
+                "requires `group_col`",
+            ),
+        ],
+    )
+    def test_invalid_structure_columns_raise_in_fit(self, kwargs, X_fit, match):
+        recorder = Recorder()
+        model = _classifier(recorder, **kwargs)
+
+        with pytest.raises(ValueError, match=match):
+            model.fit(X_fit, Y)
+        assert not hasattr(model, "X_train_")
+        assert recorder.requests == []
+
+    def test_structure_column_missing_from_x_test_raises_before_sending(self):
+        recorder = Recorder()
+        model = _classifier(
+            recorder, payload_format="parquet", thinking_mode=True, group_col="patient"
+        )
+        model.fit(X_GROUPED, Y)
+
+        with pytest.raises(ValueError, match="missing the columns"):
+            model.predict_proba(X_COMPLETE.iloc[:2])
+        assert recorder.requests == []
+
+    def test_one_class_raises_in_fit(self):
+        model = TabPFNClassifier(endpoint_url=URL, thinking_effort="high")
+        with pytest.raises(ValueError, match="at least 2 classes"):
+            model.fit(X_COMPLETE, pd.Series([1, 1, 1, 1]))
+        assert not hasattr(model, "X_train_")
+
+    def test_row_weights_raise_in_fit(self):
+        model = TabPFNClassifier(endpoint_url=URL, thinking_mode=True)
+        with pytest.raises(ValueError, match="thinking mode"):
+            model.fit(X_COMPLETE, Y, sample_weight=[1.0, 2.0, 1.0, 1.0])
+
+    def test_reuses_the_model_id_and_keeps_the_fields(self):
+        recorder = Recorder(model_id=MID)
+        model = _classifier(
+            recorder,
+            payload_format="parquet",
+            thinking_effort="low",
+            group_col="patient",
+        )
+        model.fit(X_GROUPED, Y)
+        model.predict_proba(X_GROUPED.iloc[:2])
+        model.predict_proba(X_GROUPED.iloc[2:])
+
+        config, frames = recorder.multipart()
+        assert model.model_id_ == MID
+        assert config["context"] == {"model_id": MID}
+        assert config["thinking_effort"] == "low"
+        assert config["thinking_group_col"] == "patient"
+        assert set(frames) == {"x_test"}
+        assert "patient" in frames["x_test"].columns
+        assert recorder.sent().headers["x-tabpfn-model-id"] == MID
+
+        model.fit(X_GROUPED, Y)
+        model.predict_proba(X_GROUPED.iloc[:2])
+        _, frames = recorder.multipart()
+        assert "x_train" in frames
+
+    def test_collects_by_the_model_id_a_202_names(self, clock):
+        recorder = Recorder(
+            model_id=MID,
+            answers=[
+                _thinking_answer(202, "10"),
+                httpx.ReadTimeout("held"),
+                _thinking_answer(503, "15", model_id=None),
+            ],
+        )
+        model = _classifier(recorder, thinking_mode=True)
+        model.fit(X_COMPLETE, Y)
+        proba = model.predict_proba(X_COMPLETE.iloc[:2])
+
+        np.testing.assert_allclose(proba, [[0.4, 0.6]] * 2)
+        first, *collects = recorder.bodies()
+        assert "X_train" in first and "context" not in first
+        assert "x-tabpfn-model-id" not in recorder.sent(0).headers
+        assert len(collects) == 3
+        for index, body in enumerate(collects, start=1):
+            assert body["context"] == {"model_id": MID}
+            assert "X_train" not in body and "y_train" not in body
+            assert body["thinking_effort"] == "medium"
+            assert recorder.sent(index).headers["x-tabpfn-model-id"] == MID
+        assert clock.sleeps == [10, 15]
+        assert model.model_id_ == MID
+
+    @pytest.mark.parametrize(
+        "answer",
+        [
+            _thinking_answer(503, "10", model_id=None),
+            _thinking_answer(202, "10", model_id=None),
+            httpx.ReadTimeout("held"),
+        ],
+        ids=["503", "202_without_id", "timeout"],
+    )
+    def test_resends_the_same_request_without_an_id(self, clock, answer):
+        recorder = Recorder(answers=[answer])
+        model = _classifier(recorder, thinking_mode=True)
+        model.fit(X_COMPLETE, Y)
+        model.predict_proba(X_COMPLETE.iloc[:2])
+
+        first, second = recorder.bodies()
+        assert first == second
+        assert "X_train" in second and "execution" not in second
+
+    def test_parquet_collect_sends_only_the_test_rows(self, clock):
+        recorder = Recorder(answers=[_thinking_answer(202, "10")])
+        model = _classifier(recorder, thinking_mode=True, payload_format="parquet")
+        model.fit(X_COMPLETE, Y)
+        model.predict_proba(X_COMPLETE.iloc[:2])
+
+        config, frames = recorder.multipart()
+        assert config["context"] == {"model_id": MID}
+        assert set(frames) == {"x_test"}
+
+    def test_503_without_retry_after_raises_at_once(self, clock):
+        recorder = Recorder(answers=[_thinking_answer(503, None)])
+        model = _classifier(recorder, thinking_mode=True)
+        model.fit(X_COMPLETE, Y)
+
+        with pytest.raises(httpx.HTTPStatusError):
+            model.predict_proba(X_COMPLETE.iloc[:2])
+        assert len(recorder.requests) == 1
+
+    def test_503_without_thinking_is_not_resent(self, clock):
+        recorder = Recorder(answers=[_thinking_answer(503, "5")])
+        model = _classifier(recorder)
+        model.fit(X_COMPLETE, Y)
+
+        with pytest.raises(httpx.HTTPStatusError):
+            model.predict_proba(X_COMPLETE.iloc[:2])
+        assert len(recorder.requests) == 1
+        assert clock.sleeps == []
+
+    def test_gives_up_at_the_deadline(self, clock):
+        recorder = Recorder(answers=[_thinking_answer(202, "10") for _ in range(5)])
+        model = _classifier(recorder, thinking_mode=True, async_timeout_s=25)
+        model.fit(X_COMPLETE, Y)
+
+        with pytest.raises(TimeoutError, match="may still run"):
+            model.predict_proba(X_COMPLETE.iloc[:2])
+        # Sent at 0, 10 and 20; the next one would go out at 30.
+        assert len(recorder.requests) == 3
+        assert clock.sleeps == [10, 10]
+
+    def test_timeout_past_the_deadline_raises(self, clock):
+        recorder = Recorder(answers=[httpx.ReadTimeout("held")])
+        model = _classifier(recorder, thinking_mode=True, async_timeout_s=0)
+        model.fit(X_COMPLETE, Y)
+
+        with pytest.raises(TimeoutError, match="thinking fit"):
+            model.predict_proba(X_COMPLETE.iloc[:2])
+        assert len(recorder.requests) == 1
+
+    def test_async_submit_carries_the_fields(self, clock):
+        recorder = Recorder(answers=[_accepted("5")])
+        model = _classifier(recorder, thinking_effort="high", use_async=True)
+        model.fit(X_COMPLETE, Y)
+        model.predict_proba(X_COMPLETE.iloc[:2])
+
+        submit, poll = recorder.bodies()
+        assert submit["execution"] == "async"
+        assert submit["thinking_effort"] == "high"
+        assert poll == {"job_id": submit["job_id"]}
+        assert clock.sleeps == [5]
+
+    def test_params_are_off_by_default_and_survive_clone(self):
+        params = TabPFNClassifier(endpoint_url=URL).get_params()
+        assert params["thinking_mode"] is False
+        for name in (
+            "thinking_effort",
+            "thinking_timeout_s",
+            "thinking_metric",
+            "group_col",
+            "time_col",
+            "group_time_col",
+        ):
+            assert params[name] is None
+
+        # The constructor checks nothing, as sklearn expects: `group_col`
+        # without the Parquet payload is refused only by `fit`.
+        model = TabPFNClassifier(
+            endpoint_url=URL, thinking_effort="xhigh", group_col="patient"
+        )
+        cloned = clone(model)
+        assert isinstance(cloned, TabPFNClassifier)
+        assert cloned.get_params() == model.get_params()
+
+    def test_unpickles_a_state_from_before_thinking(self):
+        state = TabPFNClassifier(endpoint_url=URL).__getstate__()
+        for key in (
+            "thinking_mode",
+            "thinking_effort",
+            "thinking_timeout_s",
+            "thinking_metric",
+            "group_col",
+            "time_col",
+            "group_time_col",
+        ):
+            del state[key]
+        restored = TabPFNClassifier.__new__(TabPFNClassifier)
+        restored.__setstate__(state)
+
+        assert restored.get_params()["thinking_mode"] is False
+        recorder = Recorder()
+        recorder.install(restored)
+        restored.fit(X_COMPLETE, Y)
+        restored.predict_proba(X_COMPLETE.iloc[:2])
+        assert not THINKING_KEYS & set(recorder.json_body())
