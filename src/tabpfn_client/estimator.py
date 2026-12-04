@@ -46,6 +46,7 @@ from tabpfn_client.utils import (
     model_limit_from_version,
     model_version_from_path,
     row_weights_frame,
+    validate_group_columns,
     validate_text_handling,
 )
 from tabpfn_client.service_wrapper import InferenceClient
@@ -690,7 +691,7 @@ class _AsyncMixin(ModelPersistenceMixin):
             raise ValueError("cross_val_predict() does not support thinking mode.")
         init()
         validate_train_set(X, y, model_path=self._get_tabpfn_config().model_path)
-        _validate_group_columns(
+        validate_group_columns(
             X,
             enabled=False,
             group_col=self.group_col,
@@ -806,7 +807,7 @@ class _AsyncMixin(ModelPersistenceMixin):
                 )
             except ValueError as e:
                 raise ValueError(f"Split {index}: {e}") from e
-            _validate_group_columns(
+            validate_group_columns(
                 X_train,
                 enabled=False,
                 group_col=self.group_col,
@@ -1743,7 +1744,7 @@ class TabPFNClassifier(
             cached_fit=self.fit_mode == "fit_with_cache"
             and not _resolve_thinking_mode(self.thinking_mode, self.thinking_effort),
         )
-        _validate_group_columns(
+        validate_group_columns(
             X,
             enabled=_resolve_thinking_mode(self.thinking_mode, self.thinking_effort),
             group_col=self.group_col,
@@ -2676,7 +2677,7 @@ class TabPFNRegressor(
             cached_fit=self.fit_mode == "fit_with_cache"
             and not _resolve_thinking_mode(self.thinking_mode, self.thinking_effort),
         )
-        _validate_group_columns(
+        validate_group_columns(
             X,
             enabled=_resolve_thinking_mode(self.thinking_mode, self.thinking_effort),
             group_col=self.group_col,
@@ -3306,7 +3307,7 @@ def _build_thinking_config(
     group_time_col: str | None = None,
 ) -> ThinkingConfig | None:
     """Validate the group columns and build the thinking config, or None if disabled."""
-    _validate_group_columns(
+    validate_group_columns(
         X,
         enabled=enabled,
         group_col=group_col,
@@ -3383,48 +3384,6 @@ def _thinking_limit(
     if version is None:
         return None
     return settings.thinking_model_limits.get(version)
-
-
-def _validate_group_columns(
-    X: Any,
-    *,
-    enabled: bool,
-    group_col: str | list[str] | None,
-    time_col: str | None,
-    group_time_col: str | None,
-) -> None:
-    """Check `group_col`, `time_col` and `group_time_col` against `X` and thinking mode.
-
-    The server reads these columns by name from the data passed to `fit` and to
-    `predict`, so `X` must be a DataFrame that holds them. `time_col` and
-    `group_time_col` need thinking mode.
-
-    Raises:
-        ValueError: `time_col` or `group_time_col` is set without thinking mode, the
-            combination is invalid, `X` is not a DataFrame, or `X` lacks a named
-            column.
-    """
-    group_cols = [group_col] if isinstance(group_col, str) else list(group_col or [])
-    named = [*group_cols, *(c for c in (time_col, group_time_col) if c is not None)]
-    if not named:
-        return
-    if not enabled and (time_col is not None or group_time_col is not None):
-        raise ValueError(
-            "`time_col` and `group_time_col` are only supported in thinking mode. "
-            "Set `thinking_mode=True`."
-        )
-    if group_col is not None and time_col is not None:
-        raise ValueError("`group_col` and `time_col` cannot be combined.")
-    if group_time_col is not None and group_col is None:
-        raise ValueError("`group_time_col` requires `group_col`.")
-    if not isinstance(X, pd.DataFrame):
-        raise ValueError(
-            "`group_col`, `time_col` and `group_time_col` name columns, so X must be "
-            f"a pandas DataFrame; got {type(X).__name__}."
-        )
-    missing = [col for col in named if col not in X.columns]
-    if missing:
-        raise ValueError(f"X is missing the columns {missing}.")
 
 
 def _cv_fold_ids(

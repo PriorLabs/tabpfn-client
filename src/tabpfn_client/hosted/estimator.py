@@ -67,6 +67,19 @@ endpoint is too busy to take the job. If `async_timeout_s` passes first,
 `predict*` raises `TimeoutError`, and the job may still run on the
 endpoint. Behind more than one replica, the load balancer must send all
 requests with the same `X-TabPFN-Job-Id` header to the same replica.
+
+`thinking_mode=True`, or any `thinking_effort`, runs the fit in thinking mode
+on an endpoint that serves it. The fit takes minutes, so the estimator reuses
+the `model_id` the endpoint returns, as `use_kv_cache` does. Without
+`use_async`, `predict*` sends the same request again while the endpoint
+answers that the fit still runs, or while the client times out waiting, until
+`async_timeout_s` passes. After a 202 that names the fit's `model_id`, the
+resend collects by that id and sends no training data. After a 503 or a client
+timeout it sends the same request, which the endpoint maps to the same fit.
+Behind more than one replica, such a resend that reaches another replica can
+start a second fit. `group_col`, `time_col` and
+`group_time_col` name columns of `X`, so they need a DataFrame and
+`payload_format="parquet"`.
 """
 
 from __future__ import annotations
@@ -85,9 +98,13 @@ import pandas as pd
 from sklearn.base import BaseEstimator, ClassifierMixin, RegressorMixin
 from sklearn.utils.validation import check_is_fitted
 
-from tabpfn_client.api_models import TabPFNSystem
+from tabpfn_client.api_models import TabPFNSystem, ThinkingEffort
 from tabpfn_client.constants import MIN_TRAIN_ROWS
-from tabpfn_client.utils import row_weight_fields, row_weights_frame
+from tabpfn_client.utils import (
+    row_weight_fields,
+    row_weights_frame,
+    validate_group_columns,
+)
 
 
 # Multipart form field name -> JSON body key for the same dataset.
@@ -104,6 +121,10 @@ _DEFAULT_RETRY_AFTER_S = 5.0
 
 # Bump when a change to the estimator's attributes can't load an older state.
 _STATE_VERSION = 1
+
+# Sent for `thinking_mode=True` alone: a level, unlike `tabpfn_systems`, turns
+# thinking on without replacing the endpoint's default systems.
+_DEFAULT_THINKING_EFFORT = "medium"
 
 
 def _to_jsonable(X: Any) -> list:
@@ -163,15 +184,59 @@ def _retry_after_s(response: httpx.Response) -> float:
     return max(float(seconds), 1.0)
 
 
-def _wait(response: httpx.Response, deadline: float, job_id: str) -> None:
+def _wait(response: httpx.Response, deadline: float, what: str) -> None:
     """Sleep as long as the response asks, or raise if that ends past `deadline`."""
     wait_s = _retry_after_s(response)
     if time.monotonic() + wait_s > deadline:
-        raise TimeoutError(
-            f"The endpoint did not answer job {job_id} within async_timeout_s. "
-            "The job may still run on the endpoint."
-        )
+        raise _out_of_time(what)
     time.sleep(wait_s)
+
+
+def _out_of_time(what: str) -> TimeoutError:
+    """The error for work the endpoint did not finish within `async_timeout_s`."""
+    return TimeoutError(
+        f"The endpoint did not answer {what} within async_timeout_s. "
+        "It may still run on the endpoint."
+    )
+
+
+def _still_running(response: httpx.Response) -> bool:
+    """Whether a thinking answer says the fit runs and asks for the request again."""
+    if response.status_code == 202:
+        return True
+    return response.status_code == 503 and "Retry-After" in response.headers
+
+
+def _running_fit_id(response: httpx.Response) -> Optional[str]:
+    """The `model_id` a 202 names its running fit by, or None."""
+    if response.status_code != 202:
+        return None
+    try:
+        body = response.json()
+    except ValueError:
+        return None
+    return body.get("model_id") if isinstance(body, dict) else None
+
+
+def _thinking_fields(
+    *,
+    effort: Optional[str],
+    timeout_s: Optional[float],
+    metric: Optional[str],
+    group_col: Optional[str | List[str]],
+    time_col: Optional[str],
+    group_time_col: Optional[str],
+) -> Dict[str, Any]:
+    """The top-level request fields that run a predict in thinking mode."""
+    fields = {
+        "thinking_effort": effort or _DEFAULT_THINKING_EFFORT,
+        "thinking_timeout_s": timeout_s,
+        "thinking_metric": metric,
+        "thinking_group_col": group_col,
+        "thinking_time_col": time_col,
+        "thinking_group_time_col": group_time_col,
+    }
+    return {name: value for name, value in fields.items() if value is not None}
 
 
 class _HostedBase(BaseEstimator):
@@ -206,6 +271,13 @@ class _HostedBase(BaseEstimator):
         tabpfn_systems: Optional[List[TabPFNSystem | str]] = None,
         use_async: bool = False,
         async_timeout_s: float = 3600.0,
+        thinking_mode: bool = False,
+        thinking_effort: Optional[ThinkingEffort] = None,
+        thinking_timeout_s: Optional[float] = None,
+        thinking_metric: Optional[str] = None,
+        group_col: Optional[str | List[str]] = None,
+        time_col: Optional[str] = None,
+        group_time_col: Optional[str] = None,
     ):
         self.endpoint_url = endpoint_url
         self.api_key = api_key
@@ -230,6 +302,46 @@ class _HostedBase(BaseEstimator):
         self.tabpfn_systems = tabpfn_systems
         self.use_async = use_async
         self.async_timeout_s = async_timeout_s
+        self.thinking_mode = thinking_mode
+        self.thinking_effort = thinking_effort
+        self.thinking_timeout_s = thinking_timeout_s
+        self.thinking_metric = thinking_metric
+        self.group_col = group_col
+        self.time_col = time_col
+        self.group_time_col = group_time_col
+
+    @property
+    def _thinking_active(self) -> bool:
+        return self.thinking_mode or self.thinking_effort is not None
+
+    def _check_structure_columns(self, X: Any) -> None:
+        """Check `group_col`, `time_col` and `group_time_col` against `X`.
+
+        Raises:
+            ValueError: If one is set without thinking mode or without the
+                Parquet payload, or does not fit `X`.
+        """
+        columns = (self.group_col, self.time_col, self.group_time_col)
+        if all(column is None for column in columns):
+            return
+        if not self._thinking_active:
+            raise ValueError(
+                "`group_col`, `time_col` and `group_time_col` need thinking mode. "
+                "Set `thinking_mode=True`."
+            )
+        # The JSON payload sends rows without column names.
+        if self.payload_format != "parquet":
+            raise ValueError(
+                "`group_col`, `time_col` and `group_time_col` need "
+                '`payload_format="parquet"`, which keeps the column names.'
+            )
+        validate_group_columns(
+            X,
+            enabled=True,
+            group_col=self.group_col,
+            time_col=self.time_col,
+            group_time_col=self.group_time_col,
+        )
 
     def _build_tabpfn_config(self) -> Dict[str, Any]:
         cfg: Dict[str, Any] = {
@@ -330,10 +442,14 @@ class _HostedBase(BaseEstimator):
             The estimator itself.
 
         Raises:
-            ValueError: If `X` and `y` have different numbers of samples, or
-                there are fewer than 2 training samples.
+            ValueError: If `X` and `y` have different numbers of samples, there
+                are fewer than 2 training samples, or thinking mode is on and
+                `y` has only one class.
             ValueError: If `sample_weight` or `label_reliability` is not valid,
                 or is given for a fit that the endpoint keeps.
+            ValueError: If `group_col`, `time_col` or `group_time_col` is set
+                without thinking mode or the Parquet payload, or does not fit
+                `X`.
         """
         X_arr = X if isinstance(X, pd.DataFrame) else np.asarray(X)
         y_arr = y if isinstance(y, (pd.DataFrame, pd.Series)) else np.asarray(y)
@@ -347,16 +463,25 @@ class _HostedBase(BaseEstimator):
                 f"Found {X_arr.shape[0]} sample(s) in the training set, but at least "
                 f"{MIN_TRAIN_ROWS} are required."
             )
+        self._check_structure_columns(X)
+        classes = np.unique(y_arr) if self._TASK == "classification" else None
+        # Refused here rather than after the first predict has sent the data.
+        if classes is not None and self._thinking_active and len(classes) < 2:
+            raise ValueError(
+                "y contains only one class; thinking mode needs at least 2 classes."
+            )
         row_weights = row_weights_frame(
             sample_weight, label_reliability, X_arr.shape[0]
         )
         if row_weights is not None and (
-            self.use_kv_cache or self.fit_mode == "fit_with_cache"
+            self.use_kv_cache
+            or self.fit_mode == "fit_with_cache"
+            or self._thinking_active
         ):
             raise ValueError(
                 "`sample_weight` and `label_reliability` are not supported for a fit "
-                "that the endpoint keeps: `use_kv_cache` or "
-                "`fit_mode='fit_with_cache'`."
+                "that the endpoint keeps: `use_kv_cache`, "
+                "`fit_mode='fit_with_cache'` or thinking mode."
             )
         self.X_train_ = X_arr
         self.y_train_ = y_arr
@@ -366,8 +491,8 @@ class _HostedBase(BaseEstimator):
         # keep hitting the old server-side model.
         self.model_id_ = None
         self._cached_model_id: Optional[str] = None
-        if self._TASK == "classification":
-            self.classes_ = np.unique(y_arr)
+        if classes is not None:
+            self.classes_ = classes
         return self
 
     def _invoke(
@@ -383,15 +508,18 @@ class _HostedBase(BaseEstimator):
         `model_id_`.
 
         Raises:
-            ValueError: If `tabpfn_systems` is not a list of strings.
+            ValueError: If `tabpfn_systems` is not a list of strings, or a
+                structure column does not fit `X_test`.
             sklearn.exceptions.NotFittedError: If neither training data nor a
                 `model_id` is available.
             httpx.HTTPStatusError: If the endpoint answers with a non-2xx
                 status.
-            TimeoutError: If `use_async` is set and the endpoint has not
-                answered the job within `async_timeout_s`.
+            TimeoutError: If `use_async` or thinking mode is set and the
+                endpoint has not answered within `async_timeout_s`.
         """
         _validate_tabpfn_systems(self.tabpfn_systems)
+        self._check_structure_columns(X_test)
+        thinking = self._thinking_active
         params: Dict[str, Any] = {"output_type": output_type}
         if predict_params:
             params.update(predict_params)
@@ -412,6 +540,18 @@ class _HostedBase(BaseEstimator):
         # Top level and omitted when unset too; `[]` is a real choice, so it is sent.
         if self.tabpfn_systems is not None:
             request["tabpfn_systems"] = list(self.tabpfn_systems)
+        # Sent on a collect by `model_id` too: the endpoint routes it by them.
+        if thinking:
+            request.update(
+                _thinking_fields(
+                    effort=self.thinking_effort,
+                    timeout_s=self.thinking_timeout_s,
+                    metric=self.thinking_metric,
+                    group_col=self.group_col,
+                    time_col=self.time_col,
+                    group_time_col=self.group_time_col,
+                )
+            )
         datasets: Dict[str, Any] = {"x_test": X_test}
 
         # Precedence: a completed fit() wins over the constructor's model_id.
@@ -421,10 +561,10 @@ class _HostedBase(BaseEstimator):
         # path only when fit() was never called.
         has_training_data = hasattr(self, "X_train_") and hasattr(self, "y_train_")
         # An earlier predict against this fit already left a model on the
-        # endpoint; reuse it rather than re-sending data it still holds.
-        cached_id = (
-            getattr(self, "_cached_model_id", None) if self.use_kv_cache else None
-        )
+        # endpoint; reuse it rather than re-sending data it still holds. A
+        # thinking endpoint always keeps its fit.
+        reuse = self.use_kv_cache or thinking
+        cached_id = getattr(self, "_cached_model_id", None) if reuse else None
         if cached_id is not None:
             request["context"] = {"model_id": cached_id}
         elif has_training_data:
@@ -441,18 +581,19 @@ class _HostedBase(BaseEstimator):
             # Neither path available — raise the standard sklearn error.
             check_is_fitted(self, ["X_train_", "y_train_"])
 
-        resp = (
-            self._post_async(request, datasets)
-            if self.use_async
-            else self._post(request, datasets, _routing_headers(request))
-        )
+        if self.use_async:
+            resp = self._post_async(request, datasets)
+        elif thinking:
+            resp = self._post_until_fitted(request, datasets)
+        else:
+            resp = self._post(request, datasets, _routing_headers(request))
         resp.raise_for_status()
         payload = resp.json()
 
         returned_id = payload.get("model_id")
         if returned_id is not None:
             self.model_id_ = returned_id
-            if self.use_kv_cache:
+            if reuse:
                 self._cached_model_id = returned_id
 
         return payload
@@ -501,16 +642,44 @@ class _HostedBase(BaseEstimator):
             resp = self._submit(request, datasets, job_id)
             if resp.status_code == 202 or "Retry-After" not in resp.headers:
                 break
-            _wait(resp, deadline, job_id)
+            _wait(resp, deadline, f"job {job_id}")
 
         # A final answer never carries `Retry-After`; the endpoint drops those.
         while resp.status_code == 202 or "Retry-After" in resp.headers:
-            _wait(resp, deadline, job_id)
+            _wait(resp, deadline, f"job {job_id}")
             # Behind a proxy a poll can queue for longer than `timeout_s`. It
             # only reads, so the loop keeps the last answer and polls again.
             with contextlib.suppress(httpx.TimeoutException):
                 resp = self._poll(request, job_id)
         return resp
+
+    def _post_until_fitted(
+        self, request: Dict[str, Any], datasets: Dict[str, Any]
+    ) -> httpx.Response:
+        """POST a thinking request again while its fit runs; return the final answer."""
+        deadline = time.monotonic() + self.async_timeout_s
+        headers = _routing_headers(request)
+        while True:
+            # An endpoint without a wait limit holds the request for the whole
+            # fit. A resend of the same body joins that fit, so a client
+            # timeout means only that the answer is not there yet.
+            try:
+                resp = self._post(request, datasets, headers)
+            except httpx.TimeoutException:
+                if time.monotonic() >= deadline:
+                    raise _out_of_time("the thinking fit") from None
+                continue
+            if not _still_running(resp):
+                return resp
+            _wait(resp, deadline, "the thinking fit")
+            model_id = _running_fit_id(resp)
+            if model_id is not None:
+                # A collect by id sends no training data again, and its
+                # model-id header lets a load balancer reach the replica that
+                # runs the fit instead of starting a second one elsewhere.
+                request = {**request, "context": {"model_id": model_id}}
+                datasets = {"x_test": datasets["x_test"]}
+                headers = _routing_headers(request)
 
     def _submit(
         self, request: Dict[str, Any], datasets: Dict[str, Any], job_id: str
