@@ -264,7 +264,7 @@ class _AsyncMixin(ModelPersistenceMixin):
 
     # Set by the estimator's `__init__`.
     client_options: ClientOptions
-    text_handling: TextHandling
+    text_handling: TextHandling | None
     paper_version: bool
     thinking_mode: bool
     thinking_effort: ThinkingEffort | None
@@ -673,7 +673,7 @@ class _AsyncMixin(ModelPersistenceMixin):
         groups: Any,
         *,
         classifier: bool,
-    ) -> tuple[Any, list[int], TextHandling]:
+    ) -> tuple[Any, list[int], TextHandling | None]:
         """Check the data and the splits as `fit()` checks a train set.
 
         Returns:
@@ -707,7 +707,7 @@ class _AsyncMixin(ModelPersistenceMixin):
         *,
         fold_ids: list[int],
         row_weights: pd.DataFrame | None,
-        text_handling: TextHandling,
+        text_handling: TextHandling | None,
         task_config: ClassifierConfig | RegressorConfig,
         method: str,
         classes: np.ndarray | None,
@@ -933,7 +933,7 @@ class TabPFNClassifier(
         group_time_col: str | None = None,
         api_mode: ApiMode = ApiMode.AUTO,
         client_options: ClientOptions | None = None,
-        text_handling: TextHandling = "advanced",
+        text_handling: TextHandling | None = None,
     ):
         """Construct a TabPFN classifier.
 
@@ -1123,9 +1123,16 @@ class TabPFNClassifier(
                 Client specific options (e.g. timeout, headers).
 
             text_handling:
-                Text-processing preset. Both choices support text. Advanced preserves
-                the default processing; simple is an alternative whose accuracy depends
-                on the dataset. Applies when preprocessing is enabled.
+                Text-processing preset. Both choices support text. `"advanced"` adds
+                character n-gram features and keeps only the generated features that
+                help the model. `"simple"` adds no n-grams and keeps every generated
+                feature. Applies when preprocessing is enabled. If None, the server
+                applies the model's default:
+
+                - v4 (`"v4_default"`): `"simple"`.
+                - Every other model: `"advanced"`.
+
+                These are server defaults and may change with server releases.
         """
         self.model_path = model_path
         self.categorical_features_indices = categorical_features_indices
@@ -1898,7 +1905,7 @@ class TabPFNRegressor(
         group_time_col: str | None = None,
         api_mode: ApiMode = ApiMode.AUTO,
         client_options: ClientOptions | None = None,
-        text_handling: TextHandling = "advanced",
+        text_handling: TextHandling | None = None,
     ):
         """Construct a TabPFN regressor.
 
@@ -2076,9 +2083,16 @@ class TabPFNRegressor(
                 Client specific options (e.g. timeout, headers).
 
             text_handling:
-                Text-processing preset. Both choices support text. Advanced preserves
-                the default processing; simple is an alternative whose accuracy depends
-                on the dataset. Applies when preprocessing is enabled.
+                Text-processing preset. Both choices support text. `"advanced"` adds
+                character n-gram features and keeps only the generated features that
+                help the model. `"simple"` adds no n-grams and keeps every generated
+                feature. Applies when preprocessing is enabled. If None, the server
+                applies the model's default:
+
+                - v4 (`"v4_default"`): `"simple"`.
+                - Every other model: `"advanced"`.
+
+                These are server defaults and may change with server releases.
         """
         self.model_path = model_path
         self.categorical_features_indices = categorical_features_indices

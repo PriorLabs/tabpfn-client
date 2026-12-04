@@ -630,6 +630,36 @@ class TestServiceClient(_ServiceClientHarness):
         assert result.status == "completed"
         assert submit_route.call_count == 1
 
+    @pytest.mark.parametrize("text_handling", [None, "advanced", "simple"])
+    def test_sends_the_text_handling_it_is_given(self, mock_server, text_handling):
+        self._route_upload(mock_server)
+        assert mock_server.router is not None
+        submit_route = mock_server.router.post("/tabpfn/submit_cross_validate_job")
+        submit_route.respond(200, json={"cv_job_id": str(CV_JOB_ID)})
+        mock_server.router.post("/tabpfn/get_cross_validate_result").respond(
+            200,
+            json={
+                "cv_job_id": str(CV_JOB_ID),
+                "status": "completed",
+                "oof_urls": [OOF_URL],
+            },
+        )
+        with self._patched():
+            ServiceClient.cross_validate(
+                np.arange(12.0).reshape(6, 2),
+                np.array([0, 1, 0, 1, 0, 1]),
+                fold_ids=self.FOLD_IDS,
+                task_config=ClassifierConfig(),
+                tabpfn_systems=["preprocessing", "text"],
+                text_handling=text_handling,
+                api_mode=ApiMode.ASYNC,
+            )
+        body = json.loads(submit_route.calls[0].request.content)
+        if text_handling is None:
+            assert "text_handling" not in body
+        else:
+            assert body["text_handling"] == text_handling
+
     def test_a_failed_job_raises_with_its_reason(self, mock_server):
         assert mock_server.router is not None
         mock_server.router.post("/tabpfn/get_cross_validate_result").respond(

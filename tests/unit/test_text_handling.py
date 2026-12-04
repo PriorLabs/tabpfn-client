@@ -54,14 +54,14 @@ def test_text_handling_reaches_fit_request(
             )
         estimator.fit(x, y)
         payload = json.loads(route.calls.last.request.content)
-        if preset == "simple":
-            assert payload["text_handling"] == "simple"
-        else:
+        if preset is None:
             assert "text_handling" not in payload
+        else:
+            assert payload["text_handling"] == preset
 
 
 @pytest.mark.parametrize("estimator_cls", [TabPFNClassifier, TabPFNRegressor])
-@pytest.mark.parametrize("preset", ["invalid", None, False])
+@pytest.mark.parametrize("preset", ["invalid", False])
 def test_invalid_text_handling_fails_before_auth(
     estimator_cls: type[TabPFNClassifier] | type[TabPFNRegressor], preset: Any
 ) -> None:
@@ -72,7 +72,7 @@ def test_invalid_text_handling_fails_before_auth(
         initialize.assert_not_called()
 
 
-@pytest.mark.parametrize("preset", ["invalid", None, False])
+@pytest.mark.parametrize("preset", ["invalid", False])
 def test_direct_client_rejects_invalid_text_handling_before_network(
     preset: Any,
 ) -> None:

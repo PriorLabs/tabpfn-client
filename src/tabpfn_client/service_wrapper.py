@@ -350,7 +350,7 @@ class InferenceClient(ServiceClientWrapper, Singleton):
         api_mode: ApiMode,
         client_options: ClientOptions | None,
         description: str | None,
-        text_handling: TextHandling = "advanced",
+        text_handling: TextHandling | None = None,
     ) -> UUID:
         """Upload a train set to the server, fit it, and wait for the fit.
 
@@ -365,7 +365,8 @@ class InferenceClient(ServiceClientWrapper, Singleton):
             api_mode: The API mode to use for the fit: SYNC, ASYNC, or AUTO.
             client_options: Client specific options (e.g. timeout, headers).
             description: Description of the dataset and task for the server.
-            text_handling: Text-processing preset, ``"advanced"`` or ``"simple"``.
+            text_handling: Text-processing preset, ``"advanced"`` or ``"simple"``;
+                None lets the server apply the model's default.
 
         Returns:
             The unique ID of the fitted train set.
@@ -400,7 +401,7 @@ class InferenceClient(ServiceClientWrapper, Singleton):
         api_mode: ApiMode,
         client_options: ClientOptions | None,
         description: str | None,
-        text_handling: TextHandling = "advanced",
+        text_handling: TextHandling | None = None,
         wait: bool = True,
         row_weights: pd.DataFrame | None = None,
     ) -> FitResponse:
@@ -417,7 +418,8 @@ class InferenceClient(ServiceClientWrapper, Singleton):
             api_mode: The API mode to use for the fit: SYNC, ASYNC, or AUTO.
             client_options: Client specific options (e.g. timeout, headers).
             description: Description of the dataset and task for the server.
-            text_handling: Text-processing preset, ``"advanced"`` or ``"simple"``.
+            text_handling: Text-processing preset, ``"advanced"`` or ``"simple"``;
+                None lets the server apply the model's default.
             wait: Whether to poll the server until the fit completes.
             row_weights: The ``sample_weight`` and ``label_reliability``
                 columns to fit with, one row per row of ``X``.
@@ -666,7 +668,7 @@ class InferenceClient(ServiceClientWrapper, Singleton):
         fold_ids: list[list[int]],
         task_config: ClassifierConfig | RegressorConfig,
         tabpfn_systems: list[TabPFNSystem],
-        text_handling: TextHandling = "advanced",
+        text_handling: TextHandling | None = None,
         api_mode: ApiMode = ApiMode.AUTO,
         client_options: ClientOptions | None = None,
         wait: bool = True,
@@ -684,7 +686,8 @@ class InferenceClient(ServiceClientWrapper, Singleton):
                 every training split.
             task_config: The classification or regression task configuration.
             tabpfn_systems: The systems to use, as for a fit.
-            text_handling: Text-processing preset, `"advanced"` or `"simple"`.
+            text_handling: Text-processing preset, `"advanced"` or `"simple"`;
+                None lets the server apply the model's default.
             api_mode: The API mode to use: SYNC, ASYNC, or AUTO.
             client_options: Client specific options (e.g. timeout, headers).
             wait: Whether to poll the server until the job completes.
@@ -726,7 +729,7 @@ class InferenceClient(ServiceClientWrapper, Singleton):
         task_config: ClassifierConfig | RegressorConfig,
         tabpfn_systems: list[TabPFNSystem],
         categorical_features_indices: list[list[int] | None] | None = None,
-        text_handling: TextHandling = "advanced",
+        text_handling: TextHandling | None = None,
         api_mode: ApiMode = ApiMode.AUTO,
         client_options: ClientOptions | None = None,
         wait: bool = True,
