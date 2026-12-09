@@ -47,6 +47,7 @@ from tabpfn_client.estimator import (
     _cv_fold_ids,
 )
 from tabpfn_client.models import ApiMode, ClientOptions
+from tabpfn_client.options import Options
 from tabpfn_client.service_wrapper import InferenceClient
 from tests.mock_tabpfn_server import MockTabPFNServer
 from tests.unit.test_client import _FakeTime
@@ -740,7 +741,15 @@ def _offline_splits_server(
         )
 
     def cross_validate_splits(splits: Any, **kwargs: Any) -> Any:
-        sent.update(kwargs, splits=splits)
+        # Taken one at a time, as the client does; a bad split raises here,
+        # before anything is recorded as sent.
+        taken = list(splits)
+        weights = [split[3] if len(split) == 4 else None for split in taken]
+        sent.update(
+            kwargs,
+            splits=[split[:3] for split in taken],
+            row_weights=None if all(w is None for w in weights) else weights,
+        )
         return _pending() if first == "pending" else completed()
 
     wait_failures = [wait_outcome] if wait_outcome is not None else []
@@ -965,6 +974,102 @@ class TestCrossValPredictSplits:
             TabPFNRegressor().cross_val_predict_splits(_splits(Y_REGRESSION), **kwargs)
         assert "splits" not in server.sent
 
+    def test_a_generator_s_splits_are_let_go_as_they_are_taken(self):
+        import gc
+        import weakref
+
+        held: list[weakref.ref] = []
+
+        def splits() -> Iterator[Any]:
+            for n in (3, 4, 5):
+                gc.collect()
+                # The earlier splits' frames are gone: only their uploads stay.
+                assert all(ref() is None for ref in held)
+                train = pd.DataFrame(X[n:])
+                test = pd.DataFrame(X[:n])
+                held.extend([weakref.ref(train), weakref.ref(test)])
+                yield train, Y_REGRESSION[n:], test
+                del train, test
+
+        with _offline_splits_server() as server:
+            outputs = TabPFNRegressor().cross_val_predict_splits(splits())
+        assert [len(o) for o in outputs] == [3, 4, 5]
+        assert [n for _, _, n in server.sent["splits"]] == [3, 4, 5]
+
+    def test_a_split_may_bring_its_own_weights(self):
+        weights = np.linspace(0.0, 1.0, N_ROWS - 4)
+        x_first, y_first, test_first = _splits(Y_REGRESSION)[0]
+        x_second, y_second, test_second = _splits(Y_REGRESSION)[1]
+        splits = iter(
+            [
+                (x_first, y_first, test_first),
+                (
+                    x_second,
+                    y_second,
+                    test_second,
+                    {"sample_weight": weights + 1, "label_reliability": weights},
+                ),
+            ]
+        )
+        with _offline_splits_server() as server:
+            TabPFNRegressor().cross_val_predict_splits(splits)
+        first, second = server.sent["row_weights"]
+        assert first is None
+        pd.testing.assert_frame_equal(
+            second,
+            pd.DataFrame({"sample_weight": weights + 1, "label_reliability": weights}),
+        )
+
+    @pytest.mark.parametrize(
+        ("own", "kwargs", "match"),
+        [
+            (
+                {"sample_weight": np.ones(N_ROWS - 3)},
+                {"sample_weight": [np.ones(N_ROWS - 3), None]},
+                "give it once",
+            ),
+            ({"weight": np.ones(N_ROWS - 3)}, {}, "mapping of"),
+            ([1.0], {}, "mapping of"),
+        ],
+    )
+    def test_bad_arguments_of_a_split_are_rejected(self, own, kwargs, match):
+        (x, y, test), second = _splits(Y_REGRESSION)
+        with _offline_splits_server() as server, pytest.raises(ValueError, match=match):
+            TabPFNRegressor().cross_val_predict_splits(
+                iter([(x, y, test, own), second]), **kwargs
+            )
+        assert "splits" not in server.sent
+
+    def test_a_split_may_bring_its_own_categorical_indices(self):
+        first, (x, y, test) = _splits(Y_REGRESSION)
+        splits = iter([first, (x, y, test, {"categorical_features_indices": [1]})])
+        with _offline_splits_server() as server:
+            TabPFNRegressor().cross_val_predict_splits(splits)
+        assert server.sent["categorical_features_indices"] == [None, [1]]
+
+    def test_weights_not_one_per_generated_split_are_rejected(self):
+        with (
+            _offline_splits_server() as server,
+            pytest.raises(ValueError, match="2 splits"),
+        ):
+            TabPFNRegressor().cross_val_predict_splits(
+                iter(_splits(Y_REGRESSION)), sample_weight=[np.ones(N_ROWS - 3)]
+            )
+        assert "splits" not in server.sent
+
+    def test_classes_span_every_generated_split(self):
+        y_first = np.where(Y_CLASSES == "c", "a", Y_CLASSES)
+        splits = iter([(X[3:], y_first[3:], X[:3]), (X[4:], Y_CLASSES[4:], X[:4])])
+        with _offline_splits_server():
+            outputs = TabPFNClassifier().cross_val_predict_splits(
+                splits, method="predict_proba"
+            )
+        assert [o.shape for o in outputs] == [(3, 3), (4, 3)]
+
+    def test_no_generated_splits_are_rejected(self):
+        with _offline_splits_server(), pytest.raises(ValueError, match="no splits"):
+            TabPFNRegressor().cross_val_predict_splits(iter([]))
+
     def test_no_splits_are_rejected(self):
         with _offline_splits_server(), pytest.raises(ValueError, match="no splits"):
             TabPFNRegressor().cross_val_predict_splits([])
@@ -1072,6 +1177,143 @@ class TestServiceClientSplits(_ServiceClientHarness):
                 tabpfn_systems=["preprocessing"],
                 row_weights=row_weights,
             )
+
+    def test_a_split_is_taken_once_the_uploads_before_it_fit_the_buffer(self):
+        x = pd.DataFrame(np.arange(12.0).reshape(6, 2))
+        events: list[str] = []
+
+        def splits() -> Iterator[Any]:
+            for i in range(3):
+                events.append(f"take {i}")
+                yield x, np.zeros(6), 2
+
+        def upload(*args: Any, **kwargs: Any) -> UUID:
+            events.append("uploaded")
+            return UUID(self.UPLOAD_ID)
+
+        with (
+            self._patched(),
+            patch(
+                "tabpfn_client.client.get_opts",
+                return_value=Options(TABPFN_CLIENT_SPLIT_UPLOAD_BUFFER_BYTES=1),
+            ),
+            patch.object(ServiceClient, "_upload_train_set", side_effect=upload),
+            patch.object(
+                ServiceClient, "_run_cross_validate", return_value="result"
+            ) as run,
+        ):
+            ServiceClient.cross_validate_splits(
+                splits(),
+                task_config=RegressorConfig(),
+                tabpfn_systems=["preprocessing"],
+            )
+        # Every split is larger than the buffer, so each upload ends before the
+        # next split is taken.
+        assert events == [
+            "take 0",
+            "uploaded",
+            "take 1",
+            "uploaded",
+            "take 2",
+            "uploaded",
+        ]
+        (req,), _ = run.call_args
+        assert [split.num_val_rows for split in req.splits] == [2, 2, 2]
+
+    def test_a_finished_upload_frees_its_room_before_an_older_one_ends(self):
+        import threading
+
+        x = pd.DataFrame(np.arange(12.0).reshape(6, 2))
+        first_may_end = threading.Event()
+        taken: list[int] = []
+        uploads = 0
+        lock = threading.Lock()
+
+        def splits() -> Iterator[Any]:
+            for i in range(3):
+                taken.append(i)
+                if i == 2:
+                    # Taken while the first upload is still running.
+                    first_may_end.set()
+                yield x, np.zeros(6), 2
+
+        def upload(*args: Any, **kwargs: Any) -> UUID:
+            nonlocal uploads
+            with lock:
+                uploads += 1
+                mine = uploads
+            if mine == 1:
+                assert first_may_end.wait(5), "the third split was never taken"
+            return UUID(self.UPLOAD_ID)
+
+        with (
+            self._patched(),
+            patch(
+                "tabpfn_client.client.get_opts",
+                return_value=Options(TABPFN_CLIENT_MAX_THREAD_PER_UPLOAD=2),
+            ),
+            patch.object(ServiceClient, "_upload_train_set", side_effect=upload),
+            patch.object(ServiceClient, "_run_cross_validate", return_value="result"),
+        ):
+            ServiceClient.cross_validate_splits(
+                splits(),
+                task_config=RegressorConfig(),
+                tabpfn_systems=["preprocessing"],
+            )
+        assert taken == [0, 1, 2]
+
+    def test_a_split_may_carry_its_weights(self):
+        x = pd.DataFrame(np.arange(12.0).reshape(6, 2))
+        weights = pd.DataFrame({"sample_weight": [1.0, 2.0, 3.0, 4.0]})
+        with (
+            self._patched(),
+            patch.object(
+                ServiceClient,
+                "_upload_train_set",
+                side_effect=lambda *a, **k: UUID(self.UPLOAD_ID),
+            ) as upload,
+            patch.object(ServiceClient, "_run_cross_validate", return_value="result"),
+        ):
+            ServiceClient.cross_validate_splits(
+                iter([(x, np.zeros(6), 2, weights)]),
+                task_config=RegressorConfig(),
+                tabpfn_systems=["preprocessing"],
+            )
+        pd.testing.assert_frame_equal(
+            upload.call_args.kwargs["row_weights"],
+            pd.DataFrame({"sample_weight": [1.0, 2.0, 3.0, 4.0, 1.0, 1.0]}),
+        )
+
+    def test_weights_both_carried_and_listed_are_rejected(self):
+        x = pd.DataFrame(np.arange(12.0).reshape(6, 2))
+        weights = pd.DataFrame({"sample_weight": [1.0] * 4})
+        with pytest.raises(ValueError, match="give them once"):
+            ServiceClient.cross_validate_splits(
+                [(x, np.zeros(6), 2, weights)],
+                task_config=RegressorConfig(),
+                tabpfn_systems=["preprocessing"],
+                row_weights=[weights],
+            )
+
+    def test_categorical_indices_not_one_per_generated_split_are_rejected(self):
+        x = pd.DataFrame(np.arange(12.0).reshape(6, 2))
+        with (
+            self._patched(),
+            patch.object(
+                ServiceClient,
+                "_upload_train_set",
+                side_effect=lambda *a, **k: UUID(self.UPLOAD_ID),
+            ),
+            patch.object(ServiceClient, "_run_cross_validate") as run,
+            pytest.raises(ValueError, match="1 entries for 2 splits"),
+        ):
+            ServiceClient.cross_validate_splits(
+                iter([(x, np.zeros(6), 2), (x, np.zeros(6), 3)]),
+                task_config=RegressorConfig(),
+                tabpfn_systems=["preprocessing"],
+                categorical_features_indices=[None],
+            )
+        run.assert_not_called()
 
     @pytest.mark.parametrize("num_val_rows", [0, 6])
     def test_a_split_without_train_or_test_rows_is_rejected(self, num_val_rows):
