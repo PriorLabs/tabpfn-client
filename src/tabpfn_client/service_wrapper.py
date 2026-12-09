@@ -17,6 +17,7 @@ from tabpfn_client.client import (
     ServiceClient,
     ClientOptions,
     PredictionResult,
+    SplitUpload,
 )
 import tabpfn_client.constants as constants
 from tabpfn_common_utils.utils import Singleton
@@ -721,7 +722,7 @@ class InferenceClient(ServiceClientWrapper, Singleton):
     @classmethod
     def cross_validate_splits(
         cls,
-        splits: list[tuple[pd.DataFrame, pd.Series | np.ndarray, int]],
+        splits: Iterable[SplitUpload],
         *,
         task_config: ClassifierConfig | RegressorConfig,
         tabpfn_systems: list[TabPFNSystem],

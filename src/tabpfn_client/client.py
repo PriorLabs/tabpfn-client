@@ -9,7 +9,7 @@ from uuid import UUID
 import base64
 from collections import deque
 from dataclasses import dataclass
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from importlib.metadata import PackageNotFoundError, version
 import io
 import json
@@ -32,6 +32,7 @@ from typing import (
     NoReturn,
     Protocol,
     Sequence,
+    Sized,
     TypeAlias,
 )
 from typing_extensions import (
@@ -454,6 +455,63 @@ def _cross_validate_resume_hint(cv_job_id: UUID) -> str:
         "call tabpfn_client.init(), then tabpfn_client.service_wrapper."
         f'InferenceClient.wait_for_cross_validate("{cv_job_id}")'
     )
+
+
+SplitUpload: TypeAlias = (
+    tuple[pd.DataFrame, pd.Series | np.ndarray, int]
+    | tuple[pd.DataFrame, pd.Series | np.ndarray, int, pd.DataFrame | None]
+)
+"""A split as `ServiceClient.cross_validate_splits` takes it: its rows, their
+targets, how many of the last rows to predict, and optionally its row weights."""
+
+
+def _check_per_split(
+    categorical_features_indices: list[list[int] | None] | None,
+    row_weights: list[pd.DataFrame | None] | None,
+    *,
+    n_splits: int,
+) -> None:
+    """Check that each per-split argument has one entry per split.
+
+    Raises:
+        ValueError: If `categorical_features_indices` or `row_weights` is given
+            and is not one entry per split.
+    """
+    for name, values in (
+        ("categorical_features_indices", categorical_features_indices),
+        ("row_weights", row_weights),
+    ):
+        if values is not None and len(values) != n_splits:
+            raise ValueError(f"{name} has {len(values)} entries for {n_splits} splits.")
+
+
+def _unpack_split(
+    index: int, split: tuple[Any, ...], row_weights: list[Any] | None
+) -> tuple[Any, Any, int, pd.DataFrame | None]:
+    """A split's rows, targets, `num_val_rows` and row weights.
+
+    Raises:
+        ValueError: If the split is not three or four elements, or has row
+            weights both of its own and in `row_weights`.
+    """
+    if len(split) not in (3, 4):
+        raise ValueError(
+            f"Split {index} has {len(split)} elements: give (X, y, num_val_rows) "
+            "or (X, y, num_val_rows, row_weights)."
+        )
+    X, y, num_val_rows = split[:3]
+    own = split[3] if len(split) == 4 else None
+    listed = (
+        row_weights[index]
+        if row_weights is not None and index < len(row_weights)
+        else None
+    )
+    if own is not None and listed is not None:
+        raise ValueError(
+            f"Split {index} has row weights of its own and in row_weights: "
+            "give them once."
+        )
+    return X, y, num_val_rows, own if own is not None else listed
 
 
 def _pad_split_weights(
@@ -1398,7 +1456,7 @@ class ServiceClient(Singleton):
     @classmethod
     def cross_validate_splits(
         cls,
-        splits: list[tuple[pd.DataFrame, pd.Series | np.ndarray, int]],
+        splits: Iterable[SplitUpload],
         *,
         task_config: ClassifierConfig | RegressorConfig,
         tabpfn_systems: list[TabPFNSystem],
@@ -1417,17 +1475,26 @@ class ServiceClient(Singleton):
         in the order given. API modes behave as for `cross_validate`, by the
         total size of the splits.
 
+        The splits are taken one at a time and each is uploaded as it comes:
+        a split is held only until its upload ends, and the next one is taken
+        while earlier uploads run only as long as those hold less than
+        `TABPFN_CLIENT_SPLIT_UPLOAD_BUFFER_BYTES`. So a generator of splits
+        never has every split in memory at once.
+
         Args:
             splits: Per split, the rows `X`, their targets `y`, and
                 `num_val_rows`: how many of the last rows are predicted rather
                 than trained on. Their targets are uploaded but not used, except
-                that a classification job's class axis spans them.
+                that a classification job's class axis spans them. A fourth
+                element, the split's row weights as in `row_weights`, may
+                follow.
             task_config: The classification or regression task configuration,
                 whose predict parameters say what each split predicts.
             tabpfn_systems: The systems to use, as for a fit. Thinking is not
                 supported.
             categorical_features_indices: Per split, the categorical columns of
-                its `X`; None for a split keeps `task_config`'s.
+                its `X`; None for a split keeps `task_config`'s. Read once the
+                last split is taken, so a caller may fill it as it yields them.
             text_handling: Text-processing preset, `"advanced"` or `"simple"`.
             api_mode: The API mode to use: SYNC, ASYNC, or AUTO.
             client_options: Client specific options (e.g. timeout, headers).
@@ -1443,9 +1510,12 @@ class ServiceClient(Singleton):
         Raises:
             ValueError: If there are no splits, a split predicts no row or
                 trains on none, `categorical_features_indices` or
-                `row_weights` is not one entry per split, a split's weights are
-                not one row per training row, `text_handling` is invalid, or a
-                split exceeds the server's size limit.
+                `row_weights` is not one entry per split, a split has row
+                weights both in `row_weights` and of its own, a split's weights
+                are not one row per training row, `text_handling` is invalid,
+                or a split exceeds the server's size limit. A split found
+                invalid is not uploaded, but earlier ones may have been; no job
+                is submitted.
             CrossValidateFailedError: If the server reports that the job
                 failed, or no longer has it.
             RuntimeError: If the server does not run cross-validation or
@@ -1456,58 +1526,67 @@ class ServiceClient(Singleton):
         validate_text_handling(text_handling)
         api_mode = ApiMode(api_mode)
         client_options = client_options or ClientOptions()
-        if not splits:
-            raise ValueError("There are no splits to cross-validate.")
+        if isinstance(splits, Sized):
+            if not len(splits):
+                raise ValueError("There are no splits to cross-validate.")
+            _check_per_split(
+                categorical_features_indices, row_weights, n_splits=len(splits)
+            )
+        budget = get_opts().TABPFN_CLIENT_SPLIT_UPLOAD_BUFFER_BYTES
+        threads = max(1, get_opts().TABPFN_CLIENT_MAX_THREAD_PER_UPLOAD)
+        uploads: list[Future[UUID]] = []
+        split_rows: list[int] = []
+        running: deque[tuple[Future[UUID], int]] = deque()
+        held = total_size = 0
+        pool = ThreadPoolExecutor(max_workers=threads)
+        try:
+            # Not `enumerate()`, whose result tuple would keep the last split
+            # alive while the next one is built.
+            index = -1
+            for split in splits:
+                index += 1
+                X, y, num_val_rows, weights = _unpack_split(index, split, row_weights)
+                if not 0 < num_val_rows < len(X):
+                    raise ValueError(
+                        f"Split {index} has {len(X)} rows, so num_val_rows="
+                        f"{num_val_rows} leaves no row to train on or to predict."
+                    )
+                df_X, df_y, size = cls._train_set_frames(X, y)
+                padded = _pad_split_weights(
+                    index, weights, len(X) - num_val_rows, num_val_rows
+                )
+                upload = pool.submit(
+                    cls._upload_train_set,
+                    df_X,
+                    df_y,
+                    row_weights=padded,
+                    description=None,
+                    client_options=client_options,
+                )
+                # The upload holds the split now; let it go when the upload ends.
+                del split, X, y, weights, df_X, df_y, padded
+                uploads.append(upload)
+                split_rows.append(num_val_rows)
+                running.append((upload, size))
+                held += size
+                total_size += size
+                while running and (held >= budget or len(running) >= threads):
+                    done, done_size = running.popleft()
+                    done.result()
+                    held -= done_size
+            if not uploads:
+                raise ValueError("There are no splits to cross-validate.")
+            _check_per_split(
+                categorical_features_indices, row_weights, n_splits=len(uploads)
+            )
+            upload_ids = [upload.result() for upload in uploads]
+        finally:
+            pool.shutdown(wait=True, cancel_futures=True)
         split_categoricals: list[list[int] | None] = (
-            [None] * len(splits)
+            [None] * len(upload_ids)
             if categorical_features_indices is None
             else list(categorical_features_indices)
         )
-        if len(split_categoricals) != len(splits):
-            raise ValueError(
-                f"categorical_features_indices has {len(split_categoricals)} "
-                f"entries for {len(splits)} splits."
-            )
-        split_weights: list[pd.DataFrame | None] = (
-            [None] * len(splits) if row_weights is None else list(row_weights)
-        )
-        if len(split_weights) != len(splits):
-            raise ValueError(
-                f"row_weights has {len(split_weights)} entries for "
-                f"{len(splits)} splits."
-            )
-        frames = []
-        uploaded_weights: list[pd.DataFrame | None] = []
-        for index, ((X, y, num_val_rows), weights) in enumerate(
-            zip(splits, split_weights)
-        ):
-            if not 0 < num_val_rows < len(X):
-                raise ValueError(
-                    f"Split {index} has {len(X)} rows, so num_val_rows="
-                    f"{num_val_rows} leaves no row to train on or to predict."
-                )
-            frames.append(cls._train_set_frames(X, y))
-            uploaded_weights.append(
-                _pad_split_weights(index, weights, len(X) - num_val_rows, num_val_rows)
-            )
-        use_async = cls._runs_as_job(api_mode, sum(size for _, _, size in frames))
-        workers = max(
-            1, min(get_opts().TABPFN_CLIENT_MAX_THREAD_PER_UPLOAD, len(frames))
-        )
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            upload_ids = list(
-                pool.map(
-                    lambda frame, weights: cls._upload_train_set(
-                        frame[0],
-                        frame[1],
-                        row_weights=weights,
-                        description=None,
-                        client_options=client_options,
-                    ),
-                    frames,
-                    uploaded_weights,
-                )
-            )
         req = SubmitCrossValidateRequest(
             task_config=task_config,
             tabpfn_systems=list(tabpfn_systems),
@@ -1518,13 +1597,16 @@ class ServiceClient(Singleton):
                     num_val_rows=num_val_rows,
                     categorical_features_indices=indices,
                 )
-                for upload_id, (_, _, num_val_rows), indices in zip(
-                    upload_ids, splits, split_categoricals
+                for upload_id, num_val_rows, indices in zip(
+                    upload_ids, split_rows, split_categoricals
                 )
             ],
         )
         return cls._run_cross_validate(
-            req, use_async=use_async, client_options=client_options, wait=wait
+            req,
+            use_async=cls._runs_as_job(api_mode, total_size),
+            client_options=client_options,
+            wait=wait,
         )
 
     @classmethod
