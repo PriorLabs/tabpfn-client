@@ -1220,6 +1220,48 @@ class TestServiceClientSplits(_ServiceClientHarness):
         (req,), _ = run.call_args
         assert [split.num_val_rows for split in req.splits] == [2, 2, 2]
 
+    def test_a_finished_upload_frees_its_room_before_an_older_one_ends(self):
+        import threading
+
+        x = pd.DataFrame(np.arange(12.0).reshape(6, 2))
+        first_may_end = threading.Event()
+        taken: list[int] = []
+        uploads = 0
+        lock = threading.Lock()
+
+        def splits() -> Iterator[Any]:
+            for i in range(3):
+                taken.append(i)
+                if i == 2:
+                    # Taken while the first upload is still running.
+                    first_may_end.set()
+                yield x, np.zeros(6), 2
+
+        def upload(*args: Any, **kwargs: Any) -> UUID:
+            nonlocal uploads
+            with lock:
+                uploads += 1
+                mine = uploads
+            if mine == 1:
+                assert first_may_end.wait(5), "the third split was never taken"
+            return UUID(self.UPLOAD_ID)
+
+        with (
+            self._patched(),
+            patch(
+                "tabpfn_client.client.get_opts",
+                return_value=Options(TABPFN_CLIENT_MAX_THREAD_PER_UPLOAD=2),
+            ),
+            patch.object(ServiceClient, "_upload_train_set", side_effect=upload),
+            patch.object(ServiceClient, "_run_cross_validate", return_value="result"),
+        ):
+            ServiceClient.cross_validate_splits(
+                splits(),
+                task_config=RegressorConfig(),
+                tabpfn_systems=["preprocessing"],
+            )
+        assert taken == [0, 1, 2]
+
     def test_a_split_may_carry_its_weights(self):
         x = pd.DataFrame(np.arange(12.0).reshape(6, 2))
         weights = pd.DataFrame({"sample_weight": [1.0, 2.0, 3.0, 4.0]})

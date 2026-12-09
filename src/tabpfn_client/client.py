@@ -9,7 +9,13 @@ from uuid import UUID
 import base64
 from collections import deque
 from dataclasses import dataclass
-from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from concurrent.futures import (
+    FIRST_COMPLETED,
+    Future,
+    ThreadPoolExecutor,
+    as_completed,
+    wait as wait_for_futures,
+)
 from importlib.metadata import PackageNotFoundError, version
 import io
 import json
@@ -1536,7 +1542,7 @@ class ServiceClient(Singleton):
         threads = max(1, get_opts().TABPFN_CLIENT_MAX_THREAD_PER_UPLOAD)
         uploads: list[Future[UUID]] = []
         split_rows: list[int] = []
-        running: deque[tuple[Future[UUID], int]] = deque()
+        running: dict[Future[UUID], int] = {}  # each upload's split size
         held = total_size = 0
         pool = ThreadPoolExecutor(max_workers=threads)
         try:
@@ -1567,13 +1573,16 @@ class ServiceClient(Singleton):
                 del split, X, y, weights, df_X, df_y, padded
                 uploads.append(upload)
                 split_rows.append(num_val_rows)
-                running.append((upload, size))
+                running[upload] = size
                 held += size
                 total_size += size
+                # Whichever uploads end first free their room, not only the
+                # oldest: one slow upload does not hold back the rest.
                 while running and (held >= budget or len(running) >= threads):
-                    done, done_size = running.popleft()
-                    done.result()
-                    held -= done_size
+                    done, _ = wait_for_futures(running, return_when=FIRST_COMPLETED)
+                    for finished in done:
+                        finished.result()
+                        held -= running.pop(finished)
             if not uploads:
                 raise ValueError("There are no splits to cross-validate.")
             _check_per_split(
