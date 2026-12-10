@@ -10,7 +10,21 @@ is shipped to the endpoint on the next `predict*` call, where the actual
 fit runs.
 
 Auth is optional: when `api_key` is set it is sent as `Bearer <api_key>`,
-otherwise no `Authorization` header is added.
+otherwise no `Authorization` header is added. An endpoint whose tokens
+expire takes an `httpx.Auth` as `auth` instead, which signs every request
+and can fetch a new token mid-run (`tabpfn_client.sap_ai_core.SAPAICoreAuth`
+is one). Set one of the two, not both.
+
+`max_retries` sends a request again after a network error, a timeout or an
+HTTP 429, 500, 502, 503 or 504, waiting as long as `Retry-After` says or
+else 1, 2, 4, ... seconds (at most 30). It is 0 by default, and async jobs
+and thinking mode keep their own waiting. `connect_timeout_s` caps the
+connect alone, so a connection that never opens fails fast and is retried
+instead of waiting the whole `timeout_s`.
+
+`n_preprocessing_jobs` is only sent when set, so the endpoint's own default
+applies otherwise and gateways that allow only a fixed set of
+`tabpfn_config` keys accept the request.
 
 Cached predict is opt-in via the `model_id` constructor argument.
 When set (and `fit()` has not been called), `predict*` sends
@@ -119,6 +133,11 @@ _JOB_ID_HEADER = "X-TabPFN-Job-Id"
 # Seconds to wait when the endpoint names no whole number in `Retry-After`.
 _DEFAULT_RETRY_AFTER_S = 5.0
 
+# Answers `max_retries` sends again: the endpoint is busy or briefly down.
+_RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
+# The longest `max_retries` waits between two tries.
+_RETRY_BACKOFF_CAP_S = 30.0
+
 # Bump when a change to the estimator's attributes can't load an older state.
 _STATE_VERSION = 1
 
@@ -200,6 +219,22 @@ def _out_of_time(what: str) -> TimeoutError:
     )
 
 
+def _retry_wait_s(response: Optional[httpx.Response], attempt: int) -> float:
+    """Seconds to wait before retry number `attempt` (0-based) of a plain request.
+
+    Args:
+        response: The answer that is retried, or None after a network error.
+        attempt: How many retries came before this one.
+
+    Returns:
+        The endpoint's `Retry-After` when it names one, else 1, 2, 4, ...
+        seconds; never more than `_RETRY_BACKOFF_CAP_S`.
+    """
+    if response is not None and "Retry-After" in response.headers:
+        return min(_retry_after_s(response), _RETRY_BACKOFF_CAP_S)
+    return min(float(2**attempt), _RETRY_BACKOFF_CAP_S)
+
+
 def _still_running(response: httpx.Response) -> bool:
     """Whether a thinking answer says the fit runs and asks for the request again."""
     if response.status_code == 202:
@@ -262,7 +297,7 @@ class _HostedBase(BaseEstimator):
         inference_precision: Literal["autocast", "auto"] | None = None,
         random_state: int | None = 0,
         inference_config: Dict[str, Any] | None = None,
-        n_preprocessing_jobs: int = 4,
+        n_preprocessing_jobs: int | None = None,
         memory_saving_mode: bool | Literal["auto"] | None = None,
         categorical_features_indices: List[int] | None = None,
         timeout_s: float = 300.0,
@@ -278,6 +313,9 @@ class _HostedBase(BaseEstimator):
         group_col: Optional[str | List[str]] = None,
         time_col: Optional[str] = None,
         group_time_col: Optional[str] = None,
+        auth: Optional[httpx.Auth] = None,
+        max_retries: int = 0,
+        connect_timeout_s: Optional[float] = None,
     ):
         self.endpoint_url = endpoint_url
         self.api_key = api_key
@@ -309,6 +347,9 @@ class _HostedBase(BaseEstimator):
         self.group_col = group_col
         self.time_col = time_col
         self.group_time_col = group_time_col
+        self.auth = auth
+        self.max_retries = max_retries
+        self.connect_timeout_s = connect_timeout_s
 
     @property
     def _thinking_active(self) -> bool:
@@ -351,8 +392,9 @@ class _HostedBase(BaseEstimator):
             "inference_precision": self.inference_precision,
             "random_state": self.random_state,
             "inference_config": self.inference_config,
-            "n_preprocessing_jobs": self.n_preprocessing_jobs,
         }
+        if self.n_preprocessing_jobs is not None:
+            cfg["n_preprocessing_jobs"] = self.n_preprocessing_jobs
         if self.memory_saving_mode is not None:
             cfg["memory_saving_mode"] = self.memory_saving_mode
         if self.categorical_features_indices is not None:
@@ -382,6 +424,23 @@ class _HostedBase(BaseEstimator):
             headers.update(self.extra_headers)
         return headers
 
+    def _url(self) -> str:
+        """The scoring URL every request goes to."""
+        return self.endpoint_url
+
+    def _auth(self) -> Optional[httpx.Auth]:
+        """The `httpx.Auth` that signs every request, or None."""
+        return self.auth
+
+    def _check_auth(self) -> None:
+        """Refuse `api_key` and `auth` together: both would set `Authorization`.
+
+        Raises:
+            ValueError: If both are set.
+        """
+        if self.api_key is not None and self.auth is not None:
+            raise ValueError("Set `api_key` or `auth`, not both.")
+
     def _http_client(self) -> httpx.Client:
         # Cache the httpx.Client so repeated predict* calls reuse the TCP /
         # TLS connection (keep-alive) instead of redoing the handshake on
@@ -389,7 +448,13 @@ class _HostedBase(BaseEstimator):
         client = getattr(self, "_cached_client", None)
         if client is not None:
             return client
-        client = httpx.Client(timeout=self.timeout_s)
+        timeout = httpx.Timeout(
+            self.timeout_s,
+            connect=self.timeout_s
+            if self.connect_timeout_s is None
+            else self.connect_timeout_s,
+        )
+        client = httpx.Client(timeout=timeout, auth=self._auth())
         self._cached_client = client
         return client
 
@@ -412,9 +477,17 @@ class _HostedBase(BaseEstimator):
             )
 
         # A state pickled before a parameter existed lacks it; its default
-        # keeps `predict*`, `get_params()` and `clone()` working.
-        params = inspect.signature(type(self).__init__).parameters.values()
-        defaults = {p.name: p.default for p in params if p.default is not p.empty}
+        # keeps `predict*`, `get_params()` and `clone()` working. A subclass
+        # may forward most parameters as **kwargs, so every class's own
+        # signature counts, the most derived one winning.
+        defaults: Dict[str, Any] = {}
+        for cls in reversed(type(self).__mro__):
+            init = cls.__dict__.get("__init__")
+            if init is None or cls is object:
+                continue
+            for p in inspect.signature(init).parameters.values():
+                if p.default is not p.empty:
+                    defaults[p.name] = p.default
         restored = {**defaults, **state}
         restored.pop("_state_version", None)
         super().__setstate__(restored)
@@ -463,6 +536,7 @@ class _HostedBase(BaseEstimator):
                 f"Found {X_arr.shape[0]} sample(s) in the training set, but at least "
                 f"{MIN_TRAIN_ROWS} are required."
             )
+        self._check_auth()
         self._check_structure_columns(X)
         classes = np.unique(y_arr) if self._TASK == "classification" else None
         # Refused here rather than after the first predict has sent the data.
@@ -518,6 +592,7 @@ class _HostedBase(BaseEstimator):
                 endpoint has not answered within `async_timeout_s`.
         """
         _validate_tabpfn_systems(self.tabpfn_systems)
+        self._check_auth()
         self._check_structure_columns(X_test)
         thinking = self._thinking_active
         params: Dict[str, Any] = {"output_type": output_type}
@@ -586,7 +661,7 @@ class _HostedBase(BaseEstimator):
         elif thinking:
             resp = self._post_until_fitted(request, datasets)
         else:
-            resp = self._post(request, datasets, _routing_headers(request))
+            resp = self._post_with_retries(request, datasets, _routing_headers(request))
         resp.raise_for_status()
         payload = resp.json()
 
@@ -611,7 +686,7 @@ class _HostedBase(BaseEstimator):
         sent.update(headers)
         if self.payload_format == "parquet":
             return self._http_client().post(
-                self.endpoint_url,
+                self._url(),
                 data={"request": json.dumps(request)},
                 files={
                     name: _to_parquet_part(value, name)
@@ -625,10 +700,40 @@ class _HostedBase(BaseEstimator):
         # Not httpx's `json=`, which rejects non-finite floats outright;
         # `json.dumps` writes the literals Python's own decoder reads back.
         return self._http_client().post(
-            self.endpoint_url,
+            self._url(),
             content=json.dumps(body).encode("utf-8"),
             headers=sent,
         )
+
+    def _post_with_retries(
+        self,
+        request: Dict[str, Any],
+        datasets: Dict[str, Any],
+        headers: Dict[str, str],
+    ) -> httpx.Response:
+        """`_post`, sent again up to `max_retries` times while it fails transiently.
+
+        A network error or timeout, and an HTTP 429, 500, 502, 503 or 504, is
+        retried (see `_retry_wait_s` for the waits); any other answer is
+        returned as it is. Once the retries are used up, the last answer is
+        returned, or the last network error raised.
+        """
+        attempt = 0
+        while True:
+            try:
+                resp: Optional[httpx.Response] = self._post(request, datasets, headers)
+            except httpx.TransportError:
+                if attempt >= self.max_retries:
+                    raise
+                resp = None
+            else:
+                if (
+                    resp.status_code not in _RETRY_STATUSES
+                    or attempt >= self.max_retries
+                ):
+                    return resp
+            time.sleep(_retry_wait_s(resp, attempt))
+            attempt += 1
 
     def _post_async(
         self, request: Dict[str, Any], datasets: Dict[str, Any]
@@ -697,7 +802,7 @@ class _HostedBase(BaseEstimator):
             {"Content-Type": "application/json", **_routing_headers(request, job_id)}
         )
         return self._http_client().post(
-            self.endpoint_url,
+            self._url(),
             content=json.dumps({"job_id": job_id}).encode("utf-8"),
             headers=headers,
         )
