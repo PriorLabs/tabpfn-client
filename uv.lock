@@ -2279,14 +2279,6 @@ wheels = [
 ]
 
 [[package]]
-name = "sseclient-py"
-version = "1.9.0"
-source = { registry = "https://pypi.org/simple" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/4d/2e/59920f7d66b7f9932a3d83dd0ec53fab001be1e058bf582606fe414a5198/sseclient_py-1.9.0-py3-none-any.whl", hash = "sha256:340062b1587fc2880892811e2ab5b176d98ef3eee98b3672ff3a3ba1e8ed0f6f", size = 8351, upload-time = "2026-01-02T23:39:30.995Z" },
-]
-
-[[package]]
 name = "tabpfn-client"
 version = "0.11.5"
 source = { editable = "." }
@@ -2303,7 +2295,6 @@ dependencies = [
     { name = "rich" },
     { name = "scikit-learn", version = "1.7.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "scikit-learn", version = "1.9.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
-    { name = "sseclient-py" },
     { name = "tabpfn-common-utils" },
     { name = "tqdm" },
     { name = "typing-extensions" },
@@ -2348,7 +2339,6 @@ requires-dist = [
     { name = "pydantic-settings", specifier = ">=2.14.2,<=2.15.0" },
     { name = "rich", specifier = ">=13.7.0,<=15.0.0" },
     { name = "scikit-learn", specifier = ">=1.3.1,<=1.9.0" },
-    { name = "sseclient-py", specifier = ">=1.8.0,<=1.9.0" },
     { name = "tabpfn-common-utils", specifier = ">=0.2.10,<=0.2.23" },
     { name = "tqdm", specifier = ">=4.63.0,<=4.70.1" },
     { name = "typing-extensions", specifier = ">=4.12.2,<=4.16.0" },
