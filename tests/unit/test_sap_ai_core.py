@@ -217,7 +217,7 @@ class TestSklearnContract:
         model = cls(deployment_url=DEPLOYMENT, n_estimators=4, auth=SAPAICoreAuth())
         cloned = clone(model)
 
-        assert isinstance(cloned, cls)
+        assert isinstance(cloned, (TabPFNClassifier, TabPFNRegressor))
         assert type(cloned) is cls
         assert cloned.get_params().keys() == model.get_params().keys()
         assert cloned.n_estimators == 4
