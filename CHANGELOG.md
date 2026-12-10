@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.5] - 2026-12-10
+
+### Added
+
+- Upload `cross_val_predict_splits()` splits one at a time as they are taken, so a generator of splits no longer holds every split in memory, and let each split bring its own `categorical_features_indices`, `sample_weight` and `label_reliability`. ([#493](https://github.com/PriorLabs/tabpfn-client/pull/493))
+
+
 ## [0.11.4] - 2026-12-04
 
 ### Added
