@@ -11,7 +11,9 @@ jobs run on a fake clock, so nothing sleeps.
 import io
 import json
 import pickle
+import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import httpx
@@ -1154,3 +1156,230 @@ class TestThinking:
         restored.fit(X_COMPLETE, Y)
         restored.predict_proba(X_COMPLETE.iloc[:2])
         assert not THINKING_KEYS & set(recorder.json_body())
+
+
+class TestPreprocessingJobs:
+    def test_default_omits_the_key(self):
+        """Gateways that allow only a fixed set of tabpfn_config keys refuse it."""
+        recorder = Recorder()
+        model = _classifier(recorder)
+        model.fit(X_COMPLETE, Y)
+        model.predict_proba(X_COMPLETE.iloc[:2])
+
+        config = recorder.json_body()["task_config"]["tabpfn_config"]
+        assert "n_preprocessing_jobs" not in config
+
+    def test_explicit_value_is_sent(self):
+        recorder = Recorder()
+        model = _classifier(recorder, n_preprocessing_jobs=2)
+        model.fit(X_COMPLETE, Y)
+        model.predict_proba(X_COMPLETE.iloc[:2])
+
+        config = recorder.json_body()["task_config"]["tabpfn_config"]
+        assert config["n_preprocessing_jobs"] == 2
+
+
+class _HeaderAuth(httpx.Auth):
+    """Signs every request with a fixed token, as a token provider would."""
+
+    def auth_flow(self, request: httpx.Request):
+        request.headers["Authorization"] = "Bearer from-auth"
+        yield request
+
+
+def _client_through(
+    recorder: Recorder, monkeypatch: pytest.MonkeyPatch
+) -> Dict[str, Any]:
+    """Route the clients `_http_client` builds to `recorder`; return their kwargs."""
+    real_client = httpx.Client
+    built: Dict[str, Any] = {}
+
+    def client(**kwargs: Any) -> httpx.Client:
+        built.update(kwargs)
+        return real_client(transport=httpx.MockTransport(recorder), **kwargs)
+
+    monkeypatch.setattr(httpx, "Client", client)
+    return built
+
+
+class TestAuth:
+    def test_auth_signs_every_request(self, monkeypatch):
+        recorder = Recorder()
+        _client_through(recorder, monkeypatch)
+        model = TabPFNClassifier(endpoint_url=URL, auth=_HeaderAuth())
+        model.fit(X_COMPLETE, Y)
+        model.predict_proba(X_COMPLETE.iloc[:2])
+
+        assert recorder.sent().headers["authorization"] == "Bearer from-auth"
+
+    def test_api_key_and_auth_together_raise_in_fit(self):
+        model = TabPFNClassifier(endpoint_url=URL, api_key="k", auth=_HeaderAuth())
+        with pytest.raises(ValueError, match="not both"):
+            model.fit(X_COMPLETE, Y)
+
+    def test_api_key_and_auth_together_raise_before_a_cached_predict(self):
+        recorder = Recorder()
+        model = _classifier(recorder, model_id=MID, api_key="k", auth=_HeaderAuth())
+        with pytest.raises(ValueError, match="not both"):
+            model.predict_proba(X_COMPLETE.iloc[:2])
+        assert recorder.requests == []
+
+    def test_connect_timeout_caps_only_the_connect(self, monkeypatch):
+        built = _client_through(Recorder(), monkeypatch)
+        model = TabPFNClassifier(endpoint_url=URL, timeout_s=300, connect_timeout_s=30)
+        model.fit(X_COMPLETE, Y)
+        model.predict_proba(X_COMPLETE.iloc[:2])
+
+        assert built["timeout"] == httpx.Timeout(300, connect=30)
+
+    def test_connect_timeout_defaults_to_the_whole_timeout(self, monkeypatch):
+        built = _client_through(Recorder(), monkeypatch)
+        model = TabPFNClassifier(endpoint_url=URL, timeout_s=300)
+        model.fit(X_COMPLETE, Y)
+        model.predict_proba(X_COMPLETE.iloc[:2])
+
+        assert built["timeout"] == httpx.Timeout(300)
+        assert built["auth"] is None
+
+
+class TestCachedClient:
+    def test_set_params_builds_a_new_client(self, monkeypatch):
+        built = _client_through(Recorder(), monkeypatch)
+        model = TabPFNClassifier(endpoint_url=URL, timeout_s=300)
+        model.fit(X_COMPLETE, Y)
+        model.predict_proba(X_COMPLETE.iloc[:2])
+        model.set_params(connect_timeout_s=5, auth=_HeaderAuth())
+        model.predict_proba(X_COMPLETE.iloc[:2])
+
+        assert built["timeout"] == httpx.Timeout(300, connect=5)
+        assert isinstance(built["auth"], _HeaderAuth)
+
+    def test_concurrent_first_requests_share_one_client(self, monkeypatch):
+        recorder = Recorder()
+        real_client = httpx.Client
+        clients: List[httpx.Client] = []
+
+        def slow_client(**kwargs: Any) -> httpx.Client:
+            time.sleep(0.05)
+            client = real_client(transport=httpx.MockTransport(recorder), **kwargs)
+            clients.append(client)
+            return client
+
+        monkeypatch.setattr(httpx, "Client", slow_client)
+        model = TabPFNClassifier(endpoint_url=URL)
+        model.fit(X_COMPLETE, Y)
+        with ThreadPoolExecutor(8) as pool:
+            list(pool.map(lambda _: model.predict_proba(X_COMPLETE.iloc[:2]), range(8)))
+
+        assert len(clients) == 1
+
+
+class TestRetries:
+    @pytest.mark.parametrize("status", [429, 500, 502, 503, 504])
+    def test_are_off_by_default(self, clock, status):
+        recorder = Recorder(statuses=[status])
+        model = _classifier(recorder)
+        model.fit(X_COMPLETE, Y)
+
+        with pytest.raises(httpx.HTTPStatusError):
+            model.predict_proba(X_COMPLETE.iloc[:2])
+        assert len(recorder.requests) == 1
+        assert clock.sleeps == []
+
+    @pytest.mark.parametrize("status", [429, 503])
+    def test_transient_answers_are_sent_again(self, clock, status):
+        recorder = Recorder(statuses=[status, status])
+        model = _classifier(recorder, max_retries=3)
+        model.fit(X_COMPLETE, Y)
+
+        assert model.predict_proba(X_COMPLETE.iloc[:2]).shape == (2, 2)
+        assert len(recorder.requests) == 3
+        assert clock.sleeps == [1.0, 2.0]
+
+    def test_connect_errors_are_sent_again(self, clock):
+        recorder = Recorder(
+            answers=[httpx.ConnectTimeout("timed out"), httpx.ConnectError("refused")]
+        )
+        model = _classifier(recorder, max_retries=2)
+        model.fit(X_COMPLETE, Y)
+
+        assert model.predict_proba(X_COMPLETE.iloc[:2]).shape == (2, 2)
+        assert len(recorder.requests) == 3
+
+    def test_retry_after_sets_the_wait(self, clock):
+        recorder = Recorder(answers=[_response(429, "7")])
+        model = _classifier(recorder, max_retries=1)
+        model.fit(X_COMPLETE, Y)
+        model.predict_proba(X_COMPLETE.iloc[:2])
+
+        assert clock.sleeps == [7.0]
+
+    def test_backoff_is_capped_and_retry_after_up_to_the_timeout(self, clock):
+        answers: List[Union[httpx.Response, Exception]] = [
+            _response(503, "600"),
+            _response(503, "90"),
+        ]
+        recorder = Recorder(answers=answers, statuses=[503] * 6)
+        model = _classifier(recorder, max_retries=8, timeout_s=300)
+        model.fit(X_COMPLETE, Y)
+        model.predict_proba(X_COMPLETE.iloc[:2])
+
+        assert clock.sleeps == [300.0, 90.0, 4.0, 8.0, 16.0, 30.0, 30.0, 30.0]
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            httpx.ReadTimeout("timed out"),
+            httpx.WriteTimeout("timed out"),
+            httpx.RemoteProtocolError("dropped"),
+        ],
+    )
+    def test_errors_after_sending_are_not_sent_again(self, clock, error):
+        recorder = Recorder(answers=[error])
+        model = _classifier(recorder, max_retries=3)
+        model.fit(X_COMPLETE, Y)
+
+        with pytest.raises(type(error)):
+            model.predict_proba(X_COMPLETE.iloc[:2])
+        assert len(recorder.requests) == 1
+
+    @pytest.mark.parametrize("status", [400, 401, 404, 422, 500, 502, 504])
+    def test_client_errors_are_not_sent_again(self, clock, status):
+        recorder = Recorder(statuses=[status])
+        model = _classifier(recorder, max_retries=3)
+        model.fit(X_COMPLETE, Y)
+
+        with pytest.raises(httpx.HTTPStatusError):
+            model.predict_proba(X_COMPLETE.iloc[:2])
+        assert len(recorder.requests) == 1
+
+    def test_the_last_answer_stands_once_retries_are_used(self, clock):
+        recorder = Recorder(statuses=[503] * 3)
+        model = _classifier(recorder, max_retries=2)
+        model.fit(X_COMPLETE, Y)
+
+        with pytest.raises(httpx.HTTPStatusError):
+            model.predict_proba(X_COMPLETE.iloc[:2])
+        assert len(recorder.requests) == 3
+
+    def test_the_last_network_error_raises_once_retries_are_used(self, clock):
+        error = httpx.ConnectError("refused")
+        recorder = Recorder(answers=[error, error])
+        model = _classifier(recorder, max_retries=1)
+        model.fit(X_COMPLETE, Y)
+
+        with pytest.raises(httpx.ConnectError):
+            model.predict_proba(X_COMPLETE.iloc[:2])
+        assert len(recorder.requests) == 2
+
+    def test_unpickles_a_state_from_before_retries(self):
+        state = TabPFNClassifier(endpoint_url=URL).__getstate__()
+        for key in ("auth", "max_retries", "connect_timeout_s"):
+            del state[key]
+        restored = TabPFNClassifier.__new__(TabPFNClassifier)
+        restored.__setstate__(state)
+
+        params = restored.get_params()
+        assert params["auth"] is None
+        assert params["max_retries"] == 0
+        assert params["connect_timeout_s"] is None

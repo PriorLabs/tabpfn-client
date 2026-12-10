@@ -436,6 +436,39 @@ clf.predict_proba(X_test_b)  # cache hit: predict only — much faster
 
 Leave `use_kv_cache=False` (the default) when each call uses a different training set; otherwise the cache is dead weight on the endpoint.
 
+## SAP AI Core
+
+If you've deployed TabPFN in SAP AI Core's generative AI hub (scenario `foundation-models`, executable `prior-labs`), you can call the deployment through `tabpfn_client.sap_ai_core` with the same scikit-learn surface. There is no PriorLabs API token in this path: you authenticate with the client credentials of your AI Core service key, and calls are billed by SAP.
+
+Give the estimator the deployment's URL and the service key, either as its JSON in `AICORE_SERVICE_KEY` or as `AICORE_AUTH_URL`, `AICORE_CLIENT_ID` and `AICORE_CLIENT_SECRET`:
+
+```python
+from tabpfn_client.sap_ai_core import TabPFNClassifier
+from sklearn.datasets import load_breast_cancer
+from sklearn.model_selection import train_test_split
+
+X, y = load_breast_cancer(return_X_y=True)
+X_train, X_test, y_train, y_test = train_test_split(
+    X, y, test_size=0.5, random_state=42
+)
+
+clf = TabPFNClassifier(
+    deployment_url="https://<ai-api>/v2/inference/deployments/<deployment-id>",
+    resource_group="default",
+)
+clf.fit(X_train, y_train)
+clf.predict(X_test)
+clf.predict_proba(X_test)
+```
+
+To read the key from a file instead, pass `auth=SAPAICoreAuth("aicore-service-key.json")`. The OAuth token is fetched on the first request and renewed before it expires, and neither the token nor the secret is saved when you pickle a fitted estimator. `deployment_url` and `resource_group` can also come from `AICORE_DEPLOYMENT_URL` and `AICORE_RESOURCE_GROUP`.
+
+Notes:
+
+- The estimators are `tabpfn_client.hosted` ones with SAP AI Core's defaults: datasets go as Parquet, and a connection that does not open or an HTTP 429 or 503 is retried three times.
+- The deployment serves one model and does not run the KV cache, async jobs, thinking mode or row weights, so `model_path`, `model_version`, `n_preprocessing_jobs`, `use_kv_cache`, `use_async`, `thinking_mode` and `sample_weight` raise a `ValueError` before anything is sent.
+- SAP limits each request, e.g. to 200 million cells of context and prediction data; see SAP's [TabPFN documentation](https://help.sap.com/docs/sap-ai-core/generative-ai/tabpfn-3-5-plus).
+
 ## Join Our Community
 
 We're building the future of tabular machine learning and would love your involvement! Here's how you can participate and get help:
