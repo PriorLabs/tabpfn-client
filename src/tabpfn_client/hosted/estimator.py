@@ -16,8 +16,9 @@ and can fetch a new token mid-run (`tabpfn_client.sap_ai_core.SAPAICoreAuth`
 is one). Set one of the two, not both.
 
 `max_retries` sends a request again when the connection does not open, or
-after an HTTP 429, 502, 503 or 504, waiting as long as `Retry-After` says or
-else 1, 2, 4, ... seconds (at most 30). It is 0 by default, and async jobs
+after an HTTP 429 or 503, waiting as long as `Retry-After` says (at most
+`timeout_s`) or else 1, 2, 4, ... seconds (at most 30). It is 0 by default,
+and async jobs
 and thinking mode keep their own waiting. `connect_timeout_s` caps the
 connect alone, so a connection that never opens fails fast and is retried
 instead of waiting the whole `timeout_s`.
@@ -102,6 +103,7 @@ import contextlib
 import inspect
 import io
 import json
+import threading
 import time
 import uuid
 from typing import Any, Dict, List, Literal, Optional, Tuple
@@ -133,12 +135,16 @@ _JOB_ID_HEADER = "X-TabPFN-Job-Id"
 # Seconds to wait when the endpoint names no whole number in `Retry-After`.
 _DEFAULT_RETRY_AFTER_S = 5.0
 
-# Answers `max_retries` sends again: the endpoint is busy or briefly down.
-_RETRY_STATUSES = frozenset({429, 502, 503, 504})
+# Answers `max_retries` sends again: the endpoint refused the request without
+# running it.
+_RETRY_STATUSES = frozenset({429, 503})
 # Errors `max_retries` sends again: the request never reached the endpoint.
 _RETRY_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout)
 # The longest backoff `max_retries` waits when the endpoint names no `Retry-After`.
 _RETRY_BACKOFF_CAP_S = 30.0
+
+# Guards the creation of every estimator's cached `httpx.Client`.
+_CLIENT_LOCK = threading.Lock()
 
 # Bump when a change to the estimator's attributes can't load an older state.
 _STATE_VERSION = 1
@@ -221,19 +227,22 @@ def _out_of_time(what: str) -> TimeoutError:
     )
 
 
-def _retry_wait_s(response: Optional[httpx.Response], attempt: int) -> float:
+def _retry_wait_s(
+    response: Optional[httpx.Response], attempt: int, max_wait_s: float
+) -> float:
     """Seconds to wait before retry number `attempt` (0-based) of a plain request.
 
     Args:
         response: The answer that is retried, or None after a connect error.
         attempt: How many retries came before this one.
+        max_wait_s: The longest `Retry-After` that is honoured.
 
     Returns:
-        The endpoint's `Retry-After` when it names one, else 1, 2, 4, ...
-        seconds up to `_RETRY_BACKOFF_CAP_S`.
+        The endpoint's `Retry-After`, up to `max_wait_s`, when it names one,
+        else 1, 2, 4, ... seconds up to `_RETRY_BACKOFF_CAP_S`.
     """
     if response is not None and "Retry-After" in response.headers:
-        return _retry_after_s(response)
+        return min(_retry_after_s(response), max_wait_s)
     return min(float(2**attempt), _RETRY_BACKOFF_CAP_S)
 
 
@@ -450,15 +459,25 @@ class _HostedBase(BaseEstimator):
         client = getattr(self, "_cached_client", None)
         if client is not None:
             return client
-        timeout = httpx.Timeout(
-            self.timeout_s,
-            connect=self.timeout_s
-            if self.connect_timeout_s is None
-            else self.connect_timeout_s,
-        )
-        client = httpx.Client(timeout=timeout, auth=self._auth())
-        self._cached_client = client
-        return client
+        with _CLIENT_LOCK:
+            client = getattr(self, "_cached_client", None)
+            if client is not None:
+                return client
+            timeout = httpx.Timeout(
+                self.timeout_s,
+                connect=self.timeout_s
+                if self.connect_timeout_s is None
+                else self.connect_timeout_s,
+            )
+            client = httpx.Client(timeout=timeout, auth=self._auth())
+            self._cached_client = client
+            return client
+
+    def set_params(self, **params: Any) -> Any:
+        """Set parameters; the next request builds a client with the new ones."""
+        result = super().set_params(**params)
+        self.__dict__.pop("_cached_client", None)
+        return result
 
     def __getstate__(self) -> Dict[str, Any]:
         # httpx.Client isn't pickleable; strip the cache for sklearn pickling.
@@ -715,8 +734,7 @@ class _HostedBase(BaseEstimator):
     ) -> httpx.Response:
         """`_post`, sent again up to `max_retries` times while it fails transiently.
 
-        A connection that does not open, and an HTTP 429, 502, 503 or 504, is
-        retried (see `_retry_wait_s` for the waits); any other answer or error
+        A connection that does not open, and an HTTP 429 or 503, is retried (see `_retry_wait_s` for the waits); any other answer or error
         is returned or raised as it is. Once the retries are used up, the last
         answer is returned, or the last connect error raised.
         """
@@ -734,7 +752,7 @@ class _HostedBase(BaseEstimator):
                     or attempt >= self.max_retries
                 ):
                     return resp
-            time.sleep(_retry_wait_s(resp, attempt))
+            time.sleep(_retry_wait_s(resp, attempt, self.timeout_s))
             attempt += 1
 
     def _post_async(

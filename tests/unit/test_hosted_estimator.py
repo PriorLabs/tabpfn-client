@@ -11,7 +11,9 @@ jobs run on a fake clock, so nothing sleeps.
 import io
 import json
 import pickle
+import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import httpx
@@ -1240,6 +1242,38 @@ class TestAuth:
         assert built["auth"] is None
 
 
+class TestCachedClient:
+    def test_set_params_builds_a_new_client(self, monkeypatch):
+        built = _client_through(Recorder(), monkeypatch)
+        model = TabPFNClassifier(endpoint_url=URL, timeout_s=300)
+        model.fit(X_COMPLETE, Y)
+        model.predict_proba(X_COMPLETE.iloc[:2])
+        model.set_params(connect_timeout_s=5, auth=_HeaderAuth())
+        model.predict_proba(X_COMPLETE.iloc[:2])
+
+        assert built["timeout"] == httpx.Timeout(300, connect=5)
+        assert isinstance(built["auth"], _HeaderAuth)
+
+    def test_concurrent_first_requests_share_one_client(self, monkeypatch):
+        recorder = Recorder()
+        real_client = httpx.Client
+        clients: List[httpx.Client] = []
+
+        def slow_client(**kwargs: Any) -> httpx.Client:
+            time.sleep(0.05)
+            client = real_client(transport=httpx.MockTransport(recorder), **kwargs)
+            clients.append(client)
+            return client
+
+        monkeypatch.setattr(httpx, "Client", slow_client)
+        model = TabPFNClassifier(endpoint_url=URL)
+        model.fit(X_COMPLETE, Y)
+        with ThreadPoolExecutor(8) as pool:
+            list(pool.map(lambda _: model.predict_proba(X_COMPLETE.iloc[:2]), range(8)))
+
+        assert len(clients) == 1
+
+
 class TestRetries:
     @pytest.mark.parametrize("status", [429, 500, 502, 503, 504])
     def test_are_off_by_default(self, clock, status):
@@ -1252,7 +1286,7 @@ class TestRetries:
         assert len(recorder.requests) == 1
         assert clock.sleeps == []
 
-    @pytest.mark.parametrize("status", [429, 502, 503, 504])
+    @pytest.mark.parametrize("status", [429, 503])
     def test_transient_answers_are_sent_again(self, clock, status):
         recorder = Recorder(statuses=[status, status])
         model = _classifier(recorder, max_retries=3)
@@ -1280,13 +1314,17 @@ class TestRetries:
 
         assert clock.sleeps == [7.0]
 
-    def test_backoff_is_capped_but_retry_after_is_not(self, clock):
-        recorder = Recorder(answers=[_response(503, "600")], statuses=[503] * 6)
-        model = _classifier(recorder, max_retries=7)
+    def test_backoff_is_capped_and_retry_after_up_to_the_timeout(self, clock):
+        answers: List[Union[httpx.Response, Exception]] = [
+            _response(503, "600"),
+            _response(503, "90"),
+        ]
+        recorder = Recorder(answers=answers, statuses=[503] * 6)
+        model = _classifier(recorder, max_retries=8, timeout_s=300)
         model.fit(X_COMPLETE, Y)
         model.predict_proba(X_COMPLETE.iloc[:2])
 
-        assert clock.sleeps == [600.0, 2.0, 4.0, 8.0, 16.0, 30.0, 30.0]
+        assert clock.sleeps == [300.0, 90.0, 4.0, 8.0, 16.0, 30.0, 30.0, 30.0]
 
     @pytest.mark.parametrize(
         "error",
@@ -1305,7 +1343,7 @@ class TestRetries:
             model.predict_proba(X_COMPLETE.iloc[:2])
         assert len(recorder.requests) == 1
 
-    @pytest.mark.parametrize("status", [400, 401, 404, 422, 500])
+    @pytest.mark.parametrize("status", [400, 401, 404, 422, 500, 502, 504])
     def test_client_errors_are_not_sent_again(self, clock, status):
         recorder = Recorder(statuses=[status])
         model = _classifier(recorder, max_retries=3)

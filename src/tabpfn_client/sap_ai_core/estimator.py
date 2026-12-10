@@ -13,7 +13,7 @@ and parameters, with SAP AI Core's defaults filled in.
 - Every request names the resource group in `AI-Resource-Group`
   (`resource_group`, else `AICORE_RESOURCE_GROUP`, else `"default"`).
 - Datasets go as Parquet. A connection that does not open within 30 seconds,
-  and an HTTP 429, 502, 503 or 504, is retried three times.
+  and an HTTP 429 or 503, is retried three times.
 
 The deployment serves one model (TabPFN-3.5 Plus) and accepts only the
 `tabpfn_config` keys SAP documents, so `model_path`, `model_version` and
@@ -51,9 +51,10 @@ _UNSUPPORTED: Dict[str, Tuple[Callable[[_HostedBase], object], str]] = {
         "does not accept this tabpfn_config key",
     ),
     "use_kv_cache": (
-        lambda m: m.use_kv_cache or m.fit_mode == "fit_with_cache" or m.model_id,
+        lambda m: m.use_kv_cache or m.fit_mode == "fit_with_cache",
         "runs without the KV cache",
     ),
+    "model_id": (lambda m: m.model_id is not None, "keeps no fitted models"),
     "use_async": (lambda m: m.use_async, "does not run async jobs"),
     "thinking_mode": (lambda m: m._thinking_active, "does not run thinking mode"),
 }
@@ -127,7 +128,8 @@ class _SAPAICoreBase(_HostedBase):
             or os.environ.get("AICORE_RESOURCE_GROUP")
             or _DEFAULT_RESOURCE_GROUP
         )
-        headers.setdefault(_RESOURCE_GROUP_HEADER, group)
+        if not any(k.lower() == _RESOURCE_GROUP_HEADER.lower() for k in headers):
+            headers[_RESOURCE_GROUP_HEADER] = group
         return headers
 
     def _check_supported(self) -> None:

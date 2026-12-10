@@ -108,13 +108,14 @@ class TestResourceGroup:
 
         assert recorder.sent().headers.get_list("ai-resource-group") == ["team-b"]
 
-    def test_extra_headers_may_set_it(self):
+    @pytest.mark.parametrize("name", ["AI-Resource-Group", "ai-resource-group"])
+    def test_extra_headers_may_set_it(self, name):
         recorder = Recorder()
         _predict(
             _classifier(
                 recorder,
                 resource_group="team-b",
-                extra_headers={"AI-Resource-Group": "team-c"},
+                extra_headers={name: "team-c"},
             )
         )
 
@@ -179,11 +180,12 @@ class TestUnsupported:
             model.fit(X_COMPLETE, Y)
         assert recorder.requests == []
 
-    def test_constructor_model_id_is_refused_before_sending(self):
+    @pytest.mark.parametrize("model_id", ["abc", ""])
+    def test_constructor_model_id_is_refused_before_sending(self, model_id):
         recorder = Recorder()
-        model = _classifier(recorder, model_id="abc")
+        model = _classifier(recorder, model_id=model_id)
 
-        with pytest.raises(ValueError, match="KV cache"):
+        with pytest.raises(ValueError, match="`model_id` is not available"):
             model.predict_proba(X_COMPLETE.iloc[:2])
         assert recorder.requests == []
 
@@ -407,3 +409,39 @@ class TestSAPAICoreAuth:
         restored = pickle.loads(data)
         assert restored.service_key_path == key_file
         assert restored.token() == "tok-2"
+
+
+class TestEndToEndAuth:
+    def test_parquet_predict_is_signed_and_resent_after_a_401(
+        self, token_server, monkeypatch
+    ):
+        monkeypatch.setenv("AICORE_SERVICE_KEY", json.dumps(KEY))
+        sent: List[Dict[str, Any]] = []
+        statuses = [401]
+
+        def endpoint(request: httpx.Request) -> httpx.Response:
+            sent.append(
+                {
+                    "authorization": request.headers["authorization"],
+                    "content_type": request.headers["content-type"],
+                    "body": request.content,
+                }
+            )
+            if statuses:
+                return httpx.Response(statuses.pop(0))
+            return httpx.Response(200, json={"prediction": [[0.4, 0.6]] * 2})
+
+        real_client = httpx.Client
+        monkeypatch.setattr(
+            httpx,
+            "Client",
+            lambda **kw: real_client(transport=httpx.MockTransport(endpoint), **kw),
+        )
+        model = TabPFNClassifier(deployment_url=DEPLOYMENT)
+        model.fit(X_COMPLETE, Y)
+
+        assert model.predict_proba(X_COMPLETE.iloc[:2]).shape == (2, 2)
+        assert [s["authorization"] for s in sent] == ["Bearer tok-1", "Bearer tok-2"]
+        assert sent[0]["content_type"].startswith("multipart/form-data")
+        assert b'name="x_train"' in sent[1]["body"]
+        assert sent[0]["body"] == sent[1]["body"]

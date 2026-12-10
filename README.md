@@ -465,7 +465,7 @@ To read the key from a file instead, pass `auth=SAPAICoreAuth("aicore-service-ke
 
 Notes:
 
-- The estimators are `tabpfn_client.hosted` ones with SAP AI Core's defaults: datasets go as Parquet, and a connection that does not open or an HTTP 429, 502, 503 or 504 is retried three times.
+- The estimators are `tabpfn_client.hosted` ones with SAP AI Core's defaults: datasets go as Parquet, and a connection that does not open or an HTTP 429 or 503 is retried three times.
 - The deployment serves one model and does not run the KV cache, async jobs, thinking mode or row weights, so `model_path`, `model_version`, `n_preprocessing_jobs`, `use_kv_cache`, `use_async`, `thinking_mode` and `sample_weight` raise a `ValueError` before anything is sent.
 - SAP limits each request, e.g. to 200 million cells of context and prediction data; see SAP's [TabPFN documentation](https://help.sap.com/docs/sap-ai-core/generative-ai/tabpfn-3-5-plus).
 
