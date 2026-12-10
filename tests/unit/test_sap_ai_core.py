@@ -78,13 +78,12 @@ class TestEndpoint:
 
         assert str(recorder.sent().url) == DEPLOYMENT + "/predict"
 
-    def test_missing_url_raises_before_sending(self):
+    def test_missing_url_raises_in_fit(self):
         recorder = Recorder()
         model = _classifier(recorder, deployment_url=None)
-        model.fit(X_COMPLETE, Y)
 
         with pytest.raises(ValueError, match="deployment_url"):
-            model.predict_proba(X_COMPLETE.iloc[:2])
+            model.fit(X_COMPLETE, Y)
         assert recorder.requests == []
 
 
@@ -218,6 +217,7 @@ class TestSklearnContract:
         model = cls(deployment_url=DEPLOYMENT, n_estimators=4, auth=SAPAICoreAuth())
         cloned = clone(model)
 
+        assert isinstance(cloned, cls)
         assert type(cloned) is cls
         assert cloned.get_params().keys() == model.get_params().keys()
         assert cloned.n_estimators == 4

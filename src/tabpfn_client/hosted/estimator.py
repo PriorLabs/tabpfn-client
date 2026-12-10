@@ -15,8 +15,8 @@ expire takes an `httpx.Auth` as `auth` instead, which signs every request
 and can fetch a new token mid-run (`tabpfn_client.sap_ai_core.SAPAICoreAuth`
 is one). Set one of the two, not both.
 
-`max_retries` sends a request again after a network error, a timeout or an
-HTTP 429, 500, 502, 503 or 504, waiting as long as `Retry-After` says or
+`max_retries` sends a request again when the connection does not open, or
+after an HTTP 429, 502, 503 or 504, waiting as long as `Retry-After` says or
 else 1, 2, 4, ... seconds (at most 30). It is 0 by default, and async jobs
 and thinking mode keep their own waiting. `connect_timeout_s` caps the
 connect alone, so a connection that never opens fails fast and is retried
@@ -134,8 +134,10 @@ _JOB_ID_HEADER = "X-TabPFN-Job-Id"
 _DEFAULT_RETRY_AFTER_S = 5.0
 
 # Answers `max_retries` sends again: the endpoint is busy or briefly down.
-_RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
-# The longest `max_retries` waits between two tries.
+_RETRY_STATUSES = frozenset({429, 502, 503, 504})
+# Errors `max_retries` sends again: the request never reached the endpoint.
+_RETRY_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout)
+# The longest backoff `max_retries` waits when the endpoint names no `Retry-After`.
 _RETRY_BACKOFF_CAP_S = 30.0
 
 # Bump when a change to the estimator's attributes can't load an older state.
@@ -223,15 +225,15 @@ def _retry_wait_s(response: Optional[httpx.Response], attempt: int) -> float:
     """Seconds to wait before retry number `attempt` (0-based) of a plain request.
 
     Args:
-        response: The answer that is retried, or None after a network error.
+        response: The answer that is retried, or None after a connect error.
         attempt: How many retries came before this one.
 
     Returns:
         The endpoint's `Retry-After` when it names one, else 1, 2, 4, ...
-        seconds; never more than `_RETRY_BACKOFF_CAP_S`.
+        seconds up to `_RETRY_BACKOFF_CAP_S`.
     """
     if response is not None and "Retry-After" in response.headers:
-        return min(_retry_after_s(response), _RETRY_BACKOFF_CAP_S)
+        return _retry_after_s(response)
     return min(float(2**attempt), _RETRY_BACKOFF_CAP_S)
 
 
@@ -713,16 +715,16 @@ class _HostedBase(BaseEstimator):
     ) -> httpx.Response:
         """`_post`, sent again up to `max_retries` times while it fails transiently.
 
-        A network error or timeout, and an HTTP 429, 500, 502, 503 or 504, is
-        retried (see `_retry_wait_s` for the waits); any other answer is
-        returned as it is. Once the retries are used up, the last answer is
-        returned, or the last network error raised.
+        A connection that does not open, and an HTTP 429, 502, 503 or 504, is
+        retried (see `_retry_wait_s` for the waits); any other answer or error
+        is returned or raised as it is. Once the retries are used up, the last
+        answer is returned, or the last connect error raised.
         """
         attempt = 0
         while True:
             try:
                 resp: Optional[httpx.Response] = self._post(request, datasets, headers)
-            except httpx.TransportError:
+            except _RETRY_ERRORS:
                 if attempt >= self.max_retries:
                     raise
                 resp = None

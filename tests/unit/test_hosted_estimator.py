@@ -1252,7 +1252,7 @@ class TestRetries:
         assert len(recorder.requests) == 1
         assert clock.sleeps == []
 
-    @pytest.mark.parametrize("status", [429, 500, 502, 503, 504])
+    @pytest.mark.parametrize("status", [429, 502, 503, 504])
     def test_transient_answers_are_sent_again(self, clock, status):
         recorder = Recorder(statuses=[status, status])
         model = _classifier(recorder, max_retries=3)
@@ -1262,9 +1262,10 @@ class TestRetries:
         assert len(recorder.requests) == 3
         assert clock.sleeps == [1.0, 2.0]
 
-    def test_network_errors_are_sent_again(self, clock):
-        error = httpx.ConnectTimeout("connect timed out")
-        recorder = Recorder(answers=[error, error])
+    def test_connect_errors_are_sent_again(self, clock):
+        recorder = Recorder(
+            answers=[httpx.ConnectTimeout("timed out"), httpx.ConnectError("refused")]
+        )
         model = _classifier(recorder, max_retries=2)
         model.fit(X_COMPLETE, Y)
 
@@ -1279,15 +1280,32 @@ class TestRetries:
 
         assert clock.sleeps == [7.0]
 
-    def test_waits_are_capped(self, clock):
+    def test_backoff_is_capped_but_retry_after_is_not(self, clock):
         recorder = Recorder(answers=[_response(503, "600")], statuses=[503] * 6)
         model = _classifier(recorder, max_retries=7)
         model.fit(X_COMPLETE, Y)
         model.predict_proba(X_COMPLETE.iloc[:2])
 
-        assert clock.sleeps == [30.0, 2.0, 4.0, 8.0, 16.0, 30.0, 30.0]
+        assert clock.sleeps == [600.0, 2.0, 4.0, 8.0, 16.0, 30.0, 30.0]
 
-    @pytest.mark.parametrize("status", [400, 401, 404, 422])
+    @pytest.mark.parametrize(
+        "error",
+        [
+            httpx.ReadTimeout("timed out"),
+            httpx.WriteTimeout("timed out"),
+            httpx.RemoteProtocolError("dropped"),
+        ],
+    )
+    def test_errors_after_sending_are_not_sent_again(self, clock, error):
+        recorder = Recorder(answers=[error])
+        model = _classifier(recorder, max_retries=3)
+        model.fit(X_COMPLETE, Y)
+
+        with pytest.raises(type(error)):
+            model.predict_proba(X_COMPLETE.iloc[:2])
+        assert len(recorder.requests) == 1
+
+    @pytest.mark.parametrize("status", [400, 401, 404, 422, 500])
     def test_client_errors_are_not_sent_again(self, clock, status):
         recorder = Recorder(statuses=[status])
         model = _classifier(recorder, max_retries=3)

@@ -12,8 +12,8 @@ and parameters, with SAP AI Core's defaults filled in.
   `api_key` token is passed.
 - Every request names the resource group in `AI-Resource-Group`
   (`resource_group`, else `AICORE_RESOURCE_GROUP`, else `"default"`).
-- Datasets go as Parquet, transient failures are retried three times, and a
-  connection that does not open within 30 seconds is retried.
+- Datasets go as Parquet. A connection that does not open within 30 seconds,
+  and an HTTP 429, 502, 503 or 504, is retried three times.
 
 The deployment serves one model (TabPFN-3.5 Plus) and accepts only the
 `tabpfn_config` keys SAP documents, so `model_path`, `model_version` and
@@ -162,14 +162,16 @@ class _SAPAICoreBase(_HostedBase):
             The estimator itself.
 
         Raises:
-            ValueError: If row weights are given, a parameter asks for something
-                the deployment does not run, or the hosted checks fail.
+            ValueError: If row weights are given, no deployment URL is set, a
+                parameter asks for something the deployment does not run, or
+                the hosted checks fail.
         """
         if sample_weight is not None or label_reliability is not None:
             raise ValueError(
                 "`sample_weight` and `label_reliability` are not available: SAP AI "
                 "Core's TabPFN deployment does not take row weights."
             )
+        self._url()
         self._check_supported()
         super().fit(X, y)
         return self
