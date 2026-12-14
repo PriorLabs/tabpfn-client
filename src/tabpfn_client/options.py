@@ -13,6 +13,10 @@ class Options(BaseSettings):
         TABPFN_TOKEN: Access token used for authentication.
         TABPFN_CLIENT_API_URL: Override for the server URL.
         TABPFN_CLIENT_MAX_THREAD_PER_UPLOAD: Maximum threads used per upload.
+        TABPFN_CLIENT_SPLIT_UPLOAD_BUFFER_BYTES: In-memory size in bytes of the
+            splits `cross_val_predict_splits()` uploads at once: it takes the
+            next split only while those still uploading hold less, and always
+            uploads one.
         TABPFN_CLIENT_TIMEOUT: Default request timeout in seconds.
         TABPFN_CLIENT_UPLOAD_TIMEOUT: Upload timeout in seconds.
         TABPFN_CLIENT_FORCE_REUPLOAD: Whether to re-upload datasets the server
@@ -29,6 +33,7 @@ class Options(BaseSettings):
     TABPFN_TOKEN: str | None = None
     TABPFN_CLIENT_API_URL: str | None = None
     TABPFN_CLIENT_MAX_THREAD_PER_UPLOAD: int = 8
+    TABPFN_CLIENT_SPLIT_UPLOAD_BUFFER_BYTES: int = 1024 * 1024 * 1024  # 1 GiB
     TABPFN_CLIENT_TIMEOUT: float = 900.0
     TABPFN_CLIENT_UPLOAD_TIMEOUT: float = 7200.0  # 2 hours
     TABPFN_CLIENT_FORCE_REUPLOAD: bool = False

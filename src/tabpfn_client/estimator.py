@@ -9,7 +9,7 @@ import logging
 import warnings
 from dataclasses import dataclass
 from uuid import UUID, uuid4
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sized
 from typing import Any, Literal, TypeVar, cast, get_args, overload
 from typing_extensions import Self
 
@@ -789,59 +789,95 @@ class _AsyncMixin(ModelPersistenceMixin):
             raise ValueError(
                 "cross_val_predict_splits() does not support thinking mode."
             )
-        splits = list(splits)
-        if not splits:
-            raise ValueError("There are no splits to cross-validate.")
-        sample_weights = _per_split("sample_weight", sample_weight, len(splits))
-        reliabilities = _per_split("label_reliability", label_reliability, len(splits))
+        listed = {
+            "categorical_features_indices": categorical_features_indices,
+            "sample_weight": sample_weight,
+            "label_reliability": label_reliability,
+        }
+        listed = {k: None if v is None else list(v) for k, v in listed.items()}
+        given: Iterable[Any] = splits
+        if isinstance(splits, Sized):
+            if not len(splits):
+                raise ValueError("There are no splits to cross-validate.")
+            for name, values in listed.items():
+                _per_split(name, values, len(splits))
         init()
         model_path = self._get_tabpfn_config().model_path
-        uploads = []
-        row_weights: list[pd.DataFrame | None] = []
-        for index, (X_train, y_train, X_test) in enumerate(splits):
-            try:
-                row_weights.append(
-                    row_weights_frame(
-                        sample_weights[index], reliabilities[index], len(X_train)
+        split_rows: list[int] = []
+        split_categoricals: list[list[int] | None] = []
+        targets: list[np.ndarray | None] = []
+        found: dict[str, Any] = {}
+
+        def uploads() -> Iterator[tuple[Any, np.ndarray, int, pd.DataFrame | None]]:
+            """Each split as uploaded, built only when the upload takes it.
+
+            Once every split is taken, it checks what spans them: the number of
+            splits, and a classifier's classes.
+            """
+            # Not `enumerate()`, whose result tuple would keep the last split
+            # alive while the next one is built.
+            index = -1
+            for split in given:
+                index += 1
+                X_train, y_train, X_test, own = _unpack_split(index, split)
+                del split
+                value = {
+                    name: _split_value(name, listed[name], index, own)
+                    for name in _SPLIT_ARGUMENTS
+                }
+                try:
+                    row_weights = row_weights_frame(
+                        value["sample_weight"],
+                        value["label_reliability"],
+                        len(X_train),
                     )
+                except ValueError as e:
+                    raise ValueError(f"Split {index}: {e}") from e
+                validate_group_columns(
+                    X_train,
+                    enabled=False,
+                    group_col=self.group_col,
+                    time_col=self.time_col,
+                    group_time_col=self.group_time_col,
                 )
-            except ValueError as e:
-                raise ValueError(f"Split {index}: {e}") from e
-            validate_group_columns(
-                X_train,
-                enabled=False,
-                group_col=self.group_col,
-                time_col=self.time_col,
-                group_time_col=self.group_time_col,
+                # A classifier's classes span every split's targets; only each
+                # split's classes are kept.
+                targets.append(validate_targets(column_or_1d(y_train)))
+                X, y, num_val_rows = _split_upload(index, X_train, y_train, X_test)
+                del X_train, y_train, X_test, own
+                # The server takes the training and test rows as one train set.
+                validate_train_set(X, y, model_path=model_path)
+                split_rows.append(num_val_rows)
+                split_categoricals.append(value["categorical_features_indices"])
+                yield X, y, num_val_rows, row_weights
+                del X, y, row_weights
+            if not split_rows:
+                raise ValueError("There are no splits to cross-validate.")
+            for name, values in listed.items():
+                _per_split(name, values, len(split_rows))
+            classes = [t for t in targets if t is not None]
+            found["classes"] = (
+                validate_targets(np.concatenate(classes)) if classes else None
             )
-            upload = _split_upload(index, X_train, y_train, X_test)
-            # The server takes the training and test rows as one train set.
-            validate_train_set(upload[0], upload[1], model_path=model_path)
-            uploads.append(upload)
-        # A classifier's classes span every split's targets.
-        classes = validate_targets(
-            np.concatenate([column_or_1d(y) for _, y, _ in splits])
-        )
 
         client_options = self._cross_val_client_options()
         result = InferenceClient.cross_validate_splits(
-            uploads,
+            uploads(),
             task_config=make_task_config(),
             tabpfn_systems=_build_tabpfn_systems(self.paper_version, False),
-            categorical_features_indices=categorical_features_indices,
+            # Filled as the splits are taken; the client reads it after the last.
+            categorical_features_indices=split_categoricals,
             text_handling=text_handling,
             api_mode=ApiMode(self.api_mode),
             client_options=client_options,
             wait=False,
-            row_weights=None if all(w is None for w in row_weights) else row_weights,
         )
-        split_rows = tuple(num_val_rows for _, _, num_val_rows in uploads)
         pending = _PendingCrossValPredict(
             cv_job_id=result.cv_job_id,
             n_rows=sum(split_rows),
             method=method,
-            classes=classes,
-            split_rows=split_rows,
+            classes=found["classes"],
+            split_rows=tuple(split_rows),
         )
         self._drop_pending_cross_val_predict()
         self._pending_cross_val_predict = pending
@@ -1588,25 +1624,33 @@ class TabPFNClassifier(
         Unlike `cross_val_predict()`, each split brings its own rows, so its
         features can come from steps fitted on that split's training rows
         only, such as the preprocessing in a pipeline. Every split is uploaded
-        on its own. This does not fit the model. `api_mode` applies as for
-        `fit()`, by the total size of the splits.
+        on its own, as it is taken from `splits`: given a generator, only the
+        splits still uploading are held at once (see
+        `TABPFN_CLIENT_SPLIT_UPLOAD_BUFFER_BYTES`), so a large table's splits
+        need not all fit in memory. This does not fit the model. `api_mode`
+        applies as for `fit()`, by the total size of the splits.
 
         Args:
-            splits: An iterable of `(X_train, y_train, X_test)`. `X_test` has
-                the columns of `X_train`, or as many when it is an array; the
-                splits may differ in columns. The training and test rows are
-                uploaded together, so the model limits apply to both.
+            splits: An iterable of `(X_train, y_train, X_test)`, or of
+                `(X_train, y_train, X_test, arguments)`, where `arguments`
+                maps any of `"categorical_features_indices"`,
+                `"sample_weight"` and `"label_reliability"` to the split's own
+                value, as the arguments below take it per split. A split built
+                as it is taken can so bring what its building found. `X_test` has the columns of `X_train`, or as many
+                when it is an array; the splits may differ in columns. The
+                training and test rows are uploaded together, so the model
+                limits apply to both.
             method: `"predict"` for class labels, `"predict_proba"` for the
                 probabilities of the classes in sorted order.
             categorical_features_indices: Per split, the categorical columns
                 of its features; None, or None for a split, keeps the model's
-                `categorical_features_indices`.
+                `categorical_features_indices`, unless the split brings its own.
             sample_weight: Experimental. Per split, one weight per row of its
                 `X_train`, as for `fit()`; None, or None for a split, fits it
-                unweighted.
+                unweighted, unless the split brings its own.
             label_reliability: Experimental. Per split, one value in [0, 1]
                 per row of its `X_train`, as for `fit()`; None, or None for a
-                split, trusts every label.
+                split, trusts every label, unless the split brings its own.
 
         Returns:
             One array per split, for its `X_test` rows in order: shape
@@ -1619,9 +1663,12 @@ class TabPFNClassifier(
             ValueError: If `method` is unknown, thinking mode is on, there are
                 no splits, a split's training and test rows together exceed
                 the model limits, a split's `X_test` has other columns, or
-                columns of another kind, than its `X_train`, `sample_weight`
-                or `label_reliability` is not one entry per split, or a split's
-                weights are invalid as `fit()` checks them.
+                columns of another kind, than its `X_train`, a per-split
+                argument is not one entry per split, a split's weights are
+                invalid as `fit()` checks them, or a split brings a per-split
+                argument that is also given here for it. A split found invalid
+                is not uploaded, but earlier ones may have been; no job is
+                submitted.
             CrossValidateFailedError: If the server reports that the job
                 failed.
             RuntimeError: If the server rejects the request.
@@ -2535,26 +2582,34 @@ class TabPFNRegressor(
         Unlike `cross_val_predict()`, each split brings its own rows, so its
         features can come from steps fitted on that split's training rows
         only, such as the preprocessing in a pipeline. Every split is uploaded
-        on its own. This does not fit the model. `api_mode` applies as for
-        `fit()`, by the total size of the splits.
+        on its own, as it is taken from `splits`: given a generator, only the
+        splits still uploading are held at once (see
+        `TABPFN_CLIENT_SPLIT_UPLOAD_BUFFER_BYTES`), so a large table's splits
+        need not all fit in memory. This does not fit the model. `api_mode`
+        applies as for `fit()`, by the total size of the splits.
 
         Args:
-            splits: An iterable of `(X_train, y_train, X_test)`. `X_test` has
-                the columns of `X_train`, or as many when it is an array; the
-                splits may differ in columns. The training and test rows are
-                uploaded together, so the model limits apply to both.
+            splits: An iterable of `(X_train, y_train, X_test)`, or of
+                `(X_train, y_train, X_test, arguments)`, where `arguments`
+                maps any of `"categorical_features_indices"`,
+                `"sample_weight"` and `"label_reliability"` to the split's own
+                value, as the arguments below take it per split. A split built
+                as it is taken can so bring what its building found. `X_test` has the columns of `X_train`, or as many
+                when it is an array; the splits may differ in columns. The
+                training and test rows are uploaded together, so the model
+                limits apply to both.
             method: `"predict"`, as for `cross_val_predict()`.
             output_type: `"mean"`, `"median"` or `"mode"`, as for
                 `cross_val_predict()`.
             categorical_features_indices: Per split, the categorical columns
                 of its features; None, or None for a split, keeps the model's
-                `categorical_features_indices`.
+                `categorical_features_indices`, unless the split brings its own.
             sample_weight: Experimental. Per split, one weight per row of its
                 `X_train`, as for `fit()`; None, or None for a split, fits it
-                unweighted.
+                unweighted, unless the split brings its own.
             label_reliability: Experimental. Per split, one value in [0, 1]
                 per row of its `X_train`, as for `fit()`; None, or None for a
-                split, trusts every label.
+                split, trusts every label, unless the split brings its own.
 
         Returns:
             One array of shape (n_test,) per split, for its `X_test` rows in
@@ -2564,9 +2619,12 @@ class TabPFNRegressor(
             ValueError: If `method` or `output_type` is unknown, thinking mode
                 is on, there are no splits, a split's training and test rows
                 together exceed the model limits, a split's `X_test` has other
-                columns, or columns of another kind, than its `X_train`,
-                `sample_weight` or `label_reliability` is not one entry per
-                split, or a split's weights are invalid as `fit()` checks them.
+                columns, or columns of another kind, than its `X_train`, a
+                per-split argument is not one entry per split, a split's
+                weights are invalid as `fit()` checks them, or a split brings a
+                per-split argument that is also given here for it. A split
+                found invalid is not uploaded, but earlier ones may have been;
+                no job is submitted.
             CrossValidateFailedError: If the server reports that the job
                 failed.
             RuntimeError: If the server rejects the request.
@@ -3434,6 +3492,55 @@ def _cv_fold_ids(
         if train.size == 0:
             raise ValueError(f"Split {fold} has an empty train set.")
     return fold_ids.tolist()
+
+
+# The per-split arguments of `cross_val_predict_splits()` a split may bring.
+_SPLIT_ARGUMENTS = (
+    "categorical_features_indices",
+    "sample_weight",
+    "label_reliability",
+)
+
+
+def _unpack_split(index: int, split: Any) -> tuple[Any, Any, Any, Mapping[str, Any]]:
+    """A split's `X_train`, `y_train`, `X_test`, and its own per-split arguments.
+
+    Raises:
+        ValueError: If the split is not three or four elements, or its fourth
+            is not a mapping of per-split arguments.
+    """
+    split = tuple(split)
+    if len(split) not in (3, 4):
+        raise ValueError(
+            f"Split {index} has {len(split)} elements: give (X_train, y_train, "
+            "X_test) or (X_train, y_train, X_test, arguments)."
+        )
+    own = split[3] if len(split) == 4 else None
+    own = {} if own is None else own
+    if not isinstance(own, Mapping) or set(own) - set(_SPLIT_ARGUMENTS):
+        raise ValueError(
+            f"Split {index}'s fourth element must be a mapping of "
+            f"{', '.join(f'`{name}`' for name in _SPLIT_ARGUMENTS)}."
+        )
+    return split[0], split[1], split[2], own
+
+
+def _split_value(
+    name: str, values: list[Any] | None, index: int, weights: Mapping[str, Any]
+) -> Any:
+    """A split's `name`: its own, or its entry of the argument `values`.
+
+    Raises:
+        ValueError: If the split has both.
+    """
+    listed = values[index] if values is not None and index < len(values) else None
+    own = weights.get(name)
+    if own is not None and listed is not None:
+        raise ValueError(
+            f"Split {index} has `{name}` of its own and in the `{name}` "
+            "argument: give it once."
+        )
+    return own if own is not None else listed
 
 
 def _per_split(name: str, values: list[Any] | None, n_splits: int) -> list[Any]:
