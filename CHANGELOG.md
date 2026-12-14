@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.6] - 2026-12-14
+
+### Added
+
+- Add `tabpfn_client.sap_ai_core` for TabPFN deployed in SAP AI Core, with `SAPAICoreAuth` renewing its OAuth token, and give the hosted estimators `auth`, `max_retries` and `connect_timeout_s`; `n_preprocessing_jobs` is now only sent when set. ([#495](https://github.com/PriorLabs/tabpfn-client/pull/495))
+
+
 ## [0.11.5] - 2026-12-10
 
 ### Added
