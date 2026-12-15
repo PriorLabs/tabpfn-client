@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `tabpfn_client.hosted` estimators take `presets`, sent only when set, and `average_before_softmax="auto"`; `sample_weight` and `label_reliability` now work with `use_kv_cache` and `fit_mode="fit_with_cache"`. An endpoint whose tabpfn or model lacks one refuses it with an HTTP 422. `tabpfn_client.sap_ai_core` refuses `presets` before sending, as its deployment does not take it. (#499)
+- `tabpfn_client.hosted` estimators take `presets`, sent only when set, and `average_before_softmax="auto"`; `sample_weight` and `label_reliability` now work with `use_kv_cache` and `fit_mode="fit_with_cache"`. An endpoint whose tabpfn or model lacks one refuses it with an HTTP 422. `tabpfn_client.sap_ai_core` refuses `presets` before sending, as its deployment does not take it. ([#499](https://github.com/PriorLabs/tabpfn-client/pull/499))
 
 ## [0.11.6] - 2026-12-14
 
