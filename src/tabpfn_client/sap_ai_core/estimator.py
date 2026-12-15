@@ -16,10 +16,10 @@ and parameters, with SAP AI Core's defaults filled in.
   and an HTTP 429 or 503, is retried three times.
 
 The deployment serves one model (TabPFN-3.5 Plus) and accepts only the
-`tabpfn_config` keys SAP documents, so `model_path`, `model_version` and
-`n_preprocessing_jobs` are refused before a request is sent, as are the
-features the deployment does not run: the KV cache, async jobs, thinking mode
-and row weights.
+`tabpfn_config` keys SAP documents, so `model_path`, `model_version`,
+`n_preprocessing_jobs` and `presets` are refused before a request is sent, as
+are the features the deployment does not run: the KV cache, async jobs,
+thinking mode and row weights.
 """
 
 from __future__ import annotations
@@ -48,6 +48,10 @@ _UNSUPPORTED: Dict[str, Tuple[Callable[[_HostedBase], object], str]] = {
     "model_version": (lambda m: m.model_version is not None, "serves one model"),
     "n_preprocessing_jobs": (
         lambda m: m.n_preprocessing_jobs is not None,
+        "does not accept this tabpfn_config key",
+    ),
+    "presets": (
+        lambda m: m.presets is not None,
         "does not accept this tabpfn_config key",
     ),
     "use_kv_cache": (

@@ -44,6 +44,14 @@ only sent when set; some deployments reject overrides.
 baked (e.g. `"v3"`, `"v3.5"`). Only sent when set, so older containers
 that don't know the field keep working.
 
+`presets` names bundles of inference settings (`"zero_inflated"` for
+regression targets with many exact zeros). `sample_weight` and
+`label_reliability` in `fit()` weigh the training rows; they need a model
+that takes them, such as TabPFN-4. Each is only sent when set, and the
+endpoint refuses it with an HTTP 422 when its tabpfn or the selected model
+lacks it, so the same estimator works against older containers as long as
+it leaves them unset.
+
 `tabpfn_systems` selects the systems the endpoint runs around the model
 (e.g. `["preprocessing", "text"]`, or `[]` for only minimal cleaning).
 Only sent when set, so older containers that don't know the field keep
@@ -116,6 +124,7 @@ from sklearn.utils.validation import check_is_fitted
 
 from tabpfn_client.api_models import TabPFNSystem, ThinkingEffort
 from tabpfn_client.constants import MIN_TRAIN_ROWS
+from tabpfn_client.models import RegressorPresetLiteral
 from tabpfn_client.utils import (
     row_weight_fields,
     row_weights_frame,
@@ -304,10 +313,11 @@ class _HostedBase(BaseEstimator):
         n_estimators: int | None = None,
         softmax_temperature: float | None = None,
         balance_probabilities: bool = False,
-        average_before_softmax: bool | None = None,
+        average_before_softmax: bool | Literal["auto"] | None = None,
         inference_precision: Literal["autocast", "auto"] | None = None,
         random_state: int | None = 0,
         inference_config: Dict[str, Any] | None = None,
+        presets: RegressorPresetLiteral | List[RegressorPresetLiteral] | None = None,
         n_preprocessing_jobs: int | None = None,
         memory_saving_mode: bool | Literal["auto"] | None = None,
         categorical_features_indices: List[int] | None = None,
@@ -342,6 +352,7 @@ class _HostedBase(BaseEstimator):
         self.inference_precision = inference_precision
         self.random_state = random_state
         self.inference_config = inference_config
+        self.presets = presets
         self.n_preprocessing_jobs = n_preprocessing_jobs
         self.memory_saving_mode = memory_saving_mode
         self.categorical_features_indices = categorical_features_indices
@@ -406,6 +417,8 @@ class _HostedBase(BaseEstimator):
         }
         if self.n_preprocessing_jobs is not None:
             cfg["n_preprocessing_jobs"] = self.n_preprocessing_jobs
+        if self.presets is not None:
+            cfg["presets"] = self.presets
         if self.memory_saving_mode is not None:
             cfg["memory_saving_mode"] = self.memory_saving_mode
         if self.categorical_features_indices is not None:
@@ -528,9 +541,11 @@ class _HostedBase(BaseEstimator):
             X: Training features.
             y: Training targets.
             sample_weight: How much each row counts in the fit, one value per
-                row. Experimental: needs a model that takes weights.
+                row. Experimental: needs a model that takes weights, such as
+                TabPFN-4; other endpoints answer with an HTTP 422.
             label_reliability: How far to trust each target, one value in
-                [0, 1] per row. Experimental: needs a model that takes weights.
+                [0, 1] per row. Experimental: needs a model that takes weights,
+                such as TabPFN-4; other endpoints answer with an HTTP 422.
 
         Returns:
             The estimator itself.
@@ -540,7 +555,7 @@ class _HostedBase(BaseEstimator):
                 are fewer than 2 training samples, or thinking mode is on and
                 `y` has only one class.
             ValueError: If `sample_weight` or `label_reliability` is not valid,
-                or is given for a fit that the endpoint keeps.
+                or is given in thinking mode.
             ValueError: If `group_col`, `time_col` or `group_time_col` is set
                 without thinking mode or the Parquet payload, or does not fit
                 `X`.
@@ -568,15 +583,12 @@ class _HostedBase(BaseEstimator):
         row_weights = row_weights_frame(
             sample_weight, label_reliability, X_arr.shape[0]
         )
-        if row_weights is not None and (
-            self.use_kv_cache
-            or self.fit_mode == "fit_with_cache"
-            or self._thinking_active
-        ):
+        # A kept fit holds the weights it was fit with, so `use_kv_cache` and
+        # `fit_mode="fit_with_cache"` take them; thinking mode does not.
+        if row_weights is not None and self._thinking_active:
             raise ValueError(
-                "`sample_weight` and `label_reliability` are not supported for a fit "
-                "that the endpoint keeps: `use_kv_cache`, "
-                "`fit_mode='fit_with_cache'` or thinking mode."
+                "`sample_weight` and `label_reliability` are not supported in "
+                "thinking mode."
             )
         self.X_train_ = X_arr
         self.y_train_ = y_arr

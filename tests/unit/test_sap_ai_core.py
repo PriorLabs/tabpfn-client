@@ -165,6 +165,7 @@ class TestUnsupported:
             ({"model_path": "v4_default"}, "model_path"),
             ({"model_version": "v3.5"}, "model_version"),
             ({"n_preprocessing_jobs": 4}, "n_preprocessing_jobs"),
+            ({"presets": "zero_inflated"}, "presets"),
             ({"use_kv_cache": True}, "use_kv_cache"),
             ({"fit_mode": "fit_with_cache"}, "use_kv_cache"),
             ({"use_async": True}, "use_async"),
