@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `estimate_cost()` raises `ValueError` before any request when `thinking_effort` is given for an operation other than `thinking_fit`; the server rejected this combination.
+
 ## [0.11.6] - 2026-12-14
 
 ### Added

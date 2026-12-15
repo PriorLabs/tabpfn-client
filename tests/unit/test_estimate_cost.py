@@ -108,6 +108,12 @@ def test_options_and_shape_without_reading_array_values(
         (np.zeros((2, 3)), np.zeros((2, 4)), {}),
         (np.zeros((2, 3)), np.zeros(2), {}),
         (np.zeros((2, 3)), np.zeros((2, 3)), {"operation": "thinking_fit"}),
+        (np.zeros((2, 3)), np.zeros((2, 3)), {"thinking_effort": "high"}),
+        (
+            np.zeros((2, 3)),
+            np.zeros((2, 3)),
+            {"operation": "thinking_predict", "thinking_effort": "high"},
+        ),
         (np.zeros((2, 3)), None, {"n_estimators": True}),
         (np.zeros((2, 3)), None, {"n_estimators": 1.5}),
         (np.zeros((2, 3)), None, {"n_estimators": 0}),
