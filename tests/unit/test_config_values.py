@@ -66,3 +66,13 @@ def test_a_valid_value_is_sent(estimator, params):
     tabpfn_config = estimator(**params)._get_tabpfn_config()
     for name, value in params.items():
         assert getattr(tabpfn_config, name) == value
+
+
+@pytest.mark.parametrize("estimator", [TabPFNClassifier, TabPFNRegressor])
+def test_a_categorical_index_past_the_last_column_is_refused(estimator):
+    X = pd.DataFrame({"f0": np.arange(20, dtype=float), "f1": np.arange(20) % 4})
+    y = np.arange(20) % 2
+    with patch.object(InferenceClient, "fit_with_result") as mock_fit:
+        with pytest.raises(ValueError, match=r"below the number of columns in X \(2\)"):
+            estimator(categorical_features_indices=[1, 2]).fit(X, y)
+    mock_fit.assert_not_called()
