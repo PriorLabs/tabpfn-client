@@ -102,7 +102,7 @@ class ClassifierTabPFNConfig(BaseModel):
     )
     softmax_temperature: float | None = Field(
         default=None,
-        description="A lower value makes the predicted probabilities more confident. The value 1.0 has no effect. If unset, the model uses its default value.",
+        description="A positive, finite value. A lower value makes the predicted probabilities more confident. The value 1.0 has no effect. If unset, the model uses its default value.",
     )
     average_before_softmax: bool | Literal["auto"] | None = Field(
         default=None,
@@ -399,7 +399,7 @@ class RegressorTabPFNConfig(BaseModel):
     )
     softmax_temperature: float | None = Field(
         default=None,
-        description="A lower value makes the predicted probabilities more confident. The value 1.0 has no effect. If unset, the model uses its default value.",
+        description="A positive, finite value. A lower value makes the predicted probabilities more confident. The value 1.0 has no effect. If unset, the model uses its default value.",
     )
     average_before_softmax: bool | Literal["auto"] | None = Field(
         default=None,

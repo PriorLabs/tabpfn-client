@@ -1837,7 +1837,11 @@ class TabPFNClassifier(
             raise ValueError(
                 "The `zero_inflated` preset is for regression only. Use TabPFNRegressor."
             )
-        _validate_random_state(self.random_state)
+        _validate_config_values(
+            random_state=self.random_state,
+            softmax_temperature=self.softmax_temperature,
+            categorical_features_indices=self.categorical_features_indices,
+        )
         if _resolve_thinking_mode(self.thinking_mode, self.thinking_effort):
             # Thinking mode sends the group columns in its own config.
             cfg.pop("group_col", None)
@@ -2812,7 +2816,11 @@ class TabPFNRegressor(
             # Nones are treated as unset
             if k in RegressorTabPFNConfig.model_fields and v is not None
         }
-        _validate_random_state(self.random_state)
+        _validate_config_values(
+            random_state=self.random_state,
+            softmax_temperature=self.softmax_temperature,
+            categorical_features_indices=self.categorical_features_indices,
+        )
         if _resolve_thinking_mode(self.thinking_mode, self.thinking_effort):
             # Thinking mode sends the group columns in its own config.
             cfg.pop("group_col", None)
@@ -3315,15 +3323,35 @@ def _validate_choice(name: str, value: str, allowed: Any) -> None:
         )
 
 
-def _validate_random_state(random_state: int | None) -> None:
-    """Reject a seed the server cannot use, before the upload.
+def _validate_config_values(
+    *,
+    random_state: int | None,
+    softmax_temperature: float | None,
+    categorical_features_indices: list[int] | None,
+) -> None:
+    """Reject values the server refuses, before the upload.
 
     Raises:
-        ValueError: If `random_state` is a negative integer.
+        ValueError: If `random_state` is negative, `softmax_temperature` is not
+            positive and finite, or an entry of `categorical_features_indices`
+            is negative.
     """
     if random_state is not None and random_state < 0:
         raise ValueError(
             f"random_state must be a non-negative integer or None, not {random_state}."
+        )
+    if softmax_temperature is not None and not (
+        np.isfinite(softmax_temperature) and softmax_temperature > 0
+    ):
+        raise ValueError(
+            "softmax_temperature must be a positive, finite number or None, "
+            f"not {softmax_temperature}."
+        )
+    negative = [i for i in categorical_features_indices or () if i < 0]
+    if negative:
+        raise ValueError(
+            "categorical_features_indices must hold non-negative column positions, "
+            f"got {negative}."
         )
 
 
