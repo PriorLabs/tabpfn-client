@@ -272,7 +272,6 @@ class _AsyncMixin(ModelPersistenceMixin):
     group_col: str | list[str] | None
     time_col: str | None
     group_time_col: str | None
-    categorical_features_indices: list[int] | None
     api_mode: ApiMode
     _fit_count: int
 
@@ -692,8 +691,6 @@ class _AsyncMixin(ModelPersistenceMixin):
             raise ValueError("cross_val_predict() does not support thinking mode.")
         init()
         validate_train_set(X, y, model_path=self._get_tabpfn_config().model_path)
-        if self.categorical_features_indices is not None:
-            _validate_categorical_indices(self.categorical_features_indices, X.shape[1])
         validate_group_columns(
             X,
             enabled=False,
@@ -850,14 +847,8 @@ class _AsyncMixin(ModelPersistenceMixin):
                 del X_train, y_train, X_test, own
                 # The server takes the training and test rows as one train set.
                 validate_train_set(X, y, model_path=model_path)
-                indices = value["categorical_features_indices"]
-                if indices is not None:
-                    try:
-                        _validate_categorical_indices(indices, X.shape[1])
-                    except ValueError as e:
-                        raise ValueError(f"Split {index}: {e}") from e
                 split_rows.append(num_val_rows)
-                split_categoricals.append(indices)
+                split_categoricals.append(value["categorical_features_indices"])
                 yield X, y, num_val_rows, row_weights
                 del X, y, row_weights
             if not split_rows:
@@ -1282,8 +1273,6 @@ class TabPFNClassifier(
         validate_train_set(
             X, y, model_path=tabpfn_config.model_path, thinking=thinking_mode
         )
-        if self.categorical_features_indices is not None:
-            _validate_categorical_indices(self.categorical_features_indices, X.shape[1])
         row_weights = row_weights_frame(sample_weight, label_reliability, X.shape[0])
         X_clean = _clean_text_features(X)
         classes = self._validate_targets_and_classes(y)
@@ -1851,6 +1840,7 @@ class TabPFNClassifier(
         _validate_config_values(
             random_state=self.random_state,
             softmax_temperature=self.softmax_temperature,
+            categorical_features_indices=self.categorical_features_indices,
         )
         if _resolve_thinking_mode(self.thinking_mode, self.thinking_effort):
             # Thinking mode sends the group columns in its own config.
@@ -2250,8 +2240,6 @@ class TabPFNRegressor(
         validate_train_set(
             X, y, model_path=tabpfn_config.model_path, thinking=thinking_mode
         )
-        if self.categorical_features_indices is not None:
-            _validate_categorical_indices(self.categorical_features_indices, X.shape[1])
         row_weights = row_weights_frame(sample_weight, label_reliability, X.shape[0])
         self._validate_targets(y)
         X_clean = _clean_text_features(X)
@@ -2831,6 +2819,7 @@ class TabPFNRegressor(
         _validate_config_values(
             random_state=self.random_state,
             softmax_temperature=self.softmax_temperature,
+            categorical_features_indices=self.categorical_features_indices,
         )
         if _resolve_thinking_mode(self.thinking_mode, self.thinking_effort):
             # Thinking mode sends the group columns in its own config.
@@ -3338,12 +3327,14 @@ def _validate_config_values(
     *,
     random_state: int | None,
     softmax_temperature: float | None,
+    categorical_features_indices: list[int] | None,
 ) -> None:
     """Reject values the server refuses, before the upload.
 
     Raises:
-        ValueError: If `random_state` is negative or `softmax_temperature` is not
-            positive and finite.
+        ValueError: If `random_state` is negative, `softmax_temperature` is not
+            positive and finite, or an entry of `categorical_features_indices`
+            is negative.
     """
     if random_state is not None and random_state < 0:
         raise ValueError(
@@ -3356,25 +3347,11 @@ def _validate_config_values(
             "softmax_temperature must be a positive, finite number or None, "
             f"not {softmax_temperature}."
         )
-
-
-def _validate_categorical_indices(indices: list[int], n_cols: int) -> None:
-    """Reject column positions that are negative or past the last column of X.
-
-    Raises:
-        ValueError: If an entry of `indices` is not a column position of X.
-    """
-    negative = [i for i in indices if i < 0]
+    negative = [i for i in categorical_features_indices or () if i < 0]
     if negative:
         raise ValueError(
             "categorical_features_indices must hold non-negative column positions, "
             f"got {negative}."
-        )
-    out_of_range = [i for i in indices if i >= n_cols]
-    if out_of_range:
-        raise ValueError(
-            "categorical_features_indices must be below the number of columns in X "
-            f"({n_cols}), got {out_of_range}."
         )
 
 

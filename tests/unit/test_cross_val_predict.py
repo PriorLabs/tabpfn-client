@@ -299,16 +299,6 @@ class TestClassifier:
                 )
         server.cv.assert_not_called()
 
-    def test_a_categorical_index_past_the_last_column_raises_before_any_request(
-        self,
-    ):
-        with _offline_server() as server:
-            with pytest.raises(ValueError, match=r"columns in X \(2\)"):
-                TabPFNClassifier(categorical_features_indices=[2]).cross_val_predict(
-                    X, Y_CLASSES
-                )
-        server.cv.assert_not_called()
-
     def test_thinking_mode_raises_before_any_request(self):
         with _offline_server() as server:
             with pytest.raises(ValueError, match="thinking"):
@@ -1056,22 +1046,6 @@ class TestCrossValPredictSplits:
         with _offline_splits_server() as server:
             TabPFNRegressor().cross_val_predict_splits(splits)
         assert server.sent["categorical_features_indices"] == [None, [1]]
-
-    @pytest.mark.parametrize(
-        ("indices", "message"),
-        [([-1], "non-negative column positions"), ([2], r"columns in X \(2\)")],
-    )
-    def test_a_split_categorical_index_off_its_columns_is_rejected(
-        self, indices, message
-    ):
-        with (
-            _offline_splits_server() as server,
-            pytest.raises(ValueError, match=f"Split 1: .*{message}"),
-        ):
-            TabPFNRegressor().cross_val_predict_splits(
-                _splits(Y_REGRESSION), categorical_features_indices=[[0], indices]
-            )
-        assert "splits" not in server.sent
 
     def test_weights_not_one_per_generated_split_are_rejected(self):
         with (
