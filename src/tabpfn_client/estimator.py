@@ -1035,7 +1035,7 @@ class TabPFNClassifier(
                 the server default is used.
 
             random_state:
-                Controls the randomness of the model. Pass an int for reproducible
+                Controls the randomness of the model. Pass a non-negative int for reproducible
                 results; pass `None` to use a fresh random seed each run.
 
             inference_config:
@@ -1837,6 +1837,7 @@ class TabPFNClassifier(
             raise ValueError(
                 "The `zero_inflated` preset is for regression only. Use TabPFNRegressor."
             )
+        _validate_random_state(self.random_state)
         if _resolve_thinking_mode(self.thinking_mode, self.thinking_effort):
             # Thinking mode sends the group columns in its own config.
             cfg.pop("group_col", None)
@@ -2004,7 +2005,7 @@ class TabPFNRegressor(
                 the server default is used.
 
             random_state:
-                Controls the randomness of the model. Pass an int for reproducible
+                Controls the randomness of the model. Pass a non-negative int for reproducible
                 results; pass `None` to use a fresh random seed each run.
 
             inference_config:
@@ -2811,6 +2812,7 @@ class TabPFNRegressor(
             # Nones are treated as unset
             if k in RegressorTabPFNConfig.model_fields and v is not None
         }
+        _validate_random_state(self.random_state)
         if _resolve_thinking_mode(self.thinking_mode, self.thinking_effort):
             # Thinking mode sends the group columns in its own config.
             cfg.pop("group_col", None)
@@ -3310,6 +3312,18 @@ def _validate_choice(name: str, value: str, allowed: Any) -> None:
     if value not in choices:
         raise ValueError(
             f"{name} must be one of {', '.join(map(repr, choices))}, not {value!r}."
+        )
+
+
+def _validate_random_state(random_state: int | None) -> None:
+    """Reject a seed the server cannot use, before the upload.
+
+    Raises:
+        ValueError: If `random_state` is a negative integer.
+    """
+    if random_state is not None and random_state < 0:
+        raise ValueError(
+            f"random_state must be a non-negative integer or None, not {random_state}."
         )
 
 

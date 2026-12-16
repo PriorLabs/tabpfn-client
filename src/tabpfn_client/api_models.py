@@ -110,7 +110,7 @@ class ClassifierTabPFNConfig(BaseModel):
     )
     random_state: int | None = Field(
         default=None,
-        description="Random seed. The same seed gives the same results. If unset, TabPFN uses its default seed.",
+        description="Random seed, a non-negative integer. The same seed gives the same results. If unset, TabPFN uses its default seed.",
     )
     inference_config: dict[str, Any] | None = Field(
         default=None,
@@ -407,7 +407,7 @@ class RegressorTabPFNConfig(BaseModel):
     )
     random_state: int | None = Field(
         default=None,
-        description="Random seed. The same seed gives the same results. If unset, TabPFN uses its default seed.",
+        description="Random seed, a non-negative integer. The same seed gives the same results. If unset, TabPFN uses its default seed.",
     )
     inference_config: dict[str, Any] | None = Field(
         default=None,
