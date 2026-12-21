@@ -3080,7 +3080,7 @@ class ServiceClient(Singleton):
             message = ""
         else:
             is_valid = False
-            message = response.json().get("message", "")
+            _, message = cls._read_json_body(response)
 
         return is_valid, message
 
@@ -3123,7 +3123,7 @@ class ServiceClient(Singleton):
             message = response.json().get("message", "")
         else:
             is_created = False
-            message = response.json().get("message", "")
+            _, message = cls._read_json_body(response)
 
         access_token = response.json()["token"] if is_created else None
         return is_created, message, access_token
@@ -3146,7 +3146,7 @@ class ServiceClient(Singleton):
             message = response.json().get("message", "")
         else:
             is_verified = False
-            message = response.json().get("message", "")
+            _, message = cls._read_json_body(response)
 
         return is_verified, message
 
@@ -3176,7 +3176,7 @@ class ServiceClient(Singleton):
             message = response.json().get("message", "")
         else:
             sent = False
-            message = response.json().get("message", "")
+            _, message = cls._read_json_body(response)
         return sent, message
 
     @classmethod
