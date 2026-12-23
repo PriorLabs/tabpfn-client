@@ -219,6 +219,40 @@ class TestServiceClient(unittest.TestCase):
         )
 
     @with_mock_server()
+    def test_signup_calls_report_an_html_rate_limit(self, mock_server):
+        # A load balancer rate limit answers with an HTML page, not JSON.
+        html = "<!doctype html><title>429 Too Many Requests</title>"
+        for route, path in (
+            (mock_server.router.post, mock_server.endpoints.validate_email.path),
+            (mock_server.router.post, mock_server.endpoints.register.path),
+            (mock_server.router.get, mock_server.endpoints.verify_email.path),
+            (
+                mock_server.router.post,
+                mock_server.endpoints.send_verification_email.path,
+            ),
+        ):
+            route(path).respond(429, text=html)
+
+        self.assertEqual(
+            ServiceClient.validate_email("dummy_email"),
+            (False, "Too Many Requests"),
+        )
+        self.assertEqual(
+            ServiceClient.register(
+                "dummy_email", "dummy_password", "dummy_password", "dummy_link", {}
+            ),
+            (False, "Too Many Requests", None),
+        )
+        self.assertEqual(
+            ServiceClient.verify_email("dummy_code", "dummy_token"),
+            (False, "Too Many Requests"),
+        )
+        self.assertEqual(
+            ServiceClient.send_verification_email("dummy_token"),
+            (False, "Too Many Requests"),
+        )
+
+    @with_mock_server()
     def test_invalid_auth_token(self, mock_server):
         mock_server.router.get(mock_server.endpoints.protected_root.path).respond(401)
         self.assertFalse(ServiceClient.is_auth_token_outdated("fake_token"))

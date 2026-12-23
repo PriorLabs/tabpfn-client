@@ -60,7 +60,8 @@ def estimate_cost(
         model_version: Model version to price. Resolved by the server if None.
         operation: Operation to price.
         n_estimators: Number of estimators. Resolved by the server if None.
-        thinking_effort: Effort level for thinking operations.
+        thinking_effort: Effort level of a ``thinking_fit``. Only valid with
+            that operation.
 
     Returns:
         The server's cost estimate.
@@ -68,9 +69,12 @@ def estimate_cost(
     Raises:
         ValueError: If an input is not two-dimensional or has invalid row or
             feature counts, if X_train and X_test differ in feature count, if
-            X_test is given for ``thinking_fit``, or if ``n_estimators`` is not a
-            positive integer.
+            X_test is given for ``thinking_fit``, if ``thinking_effort`` is given
+            for another operation, or if ``n_estimators`` is not a positive
+            integer.
     """
+    if thinking_effort is not None and operation != "thinking_fit":
+        raise ValueError("thinking_effort applies only to operation='thinking_fit'")
     train_rows, raw_columns = _shape(X_train, "X_train")
     test_rows = 0
     if X_test is not None:
