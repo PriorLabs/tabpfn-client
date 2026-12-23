@@ -3,7 +3,7 @@
 """Unit tests for the self-hosted endpoint estimators.
 
 Cover the wire format (JSON stays the default, and `payload_format="parquet"`
-moves the datasets into multipart file parts), the `use_kv_cache` fast path,
+moves the datasets into multipart file parts), the kept-fit fast path,
 async jobs, the routing headers, and the sklearn estimator contract. Async
 jobs run on a fake clock, so nothing sleeps.
 """
@@ -270,16 +270,90 @@ class TestKvCache:
 
         assert all("X_train" in body for body in recorder.bodies())
 
-    def test_eviction_surfaces_rather_than_refitting(self):
-        """An evicted id is the caller's to handle, as in the other backends."""
-        recorder = Recorder(model_id="mid", statuses=[200, 404])
-        model = _classifier(recorder, use_kv_cache=True)
+    def test_fit_with_cache_reuses_the_model_id(self):
+        recorder = Recorder(model_id="mid")
+        model = _classifier(recorder, fit_mode="fit_with_cache")
+        model.fit(X_COMPLETE, Y)
+        model.predict_proba(X_COMPLETE.iloc[:2])
+        model.predict(X_COMPLETE.iloc[:2])
+
+        first, second = recorder.bodies()
+        assert "X_train" in first and "context" not in first
+        assert second["context"] == {"model_id": "mid"}
+        assert "X_train" not in second
+
+    @pytest.mark.parametrize(
+        "error", [{"detail": "gone"}, {"error_code": "MODEL_NOT_CACHED"}]
+    )
+    def test_eviction_sends_the_training_data_again(self, error):
+        """Containers from before error codes answer the 404 without one."""
+        recorder = Recorder(
+            model_id="mid",
+            answers=[
+                httpx.Response(
+                    200, json={"prediction": [[0.4, 0.6]] * 2, "model_id": "mid"}
+                ),
+                httpx.Response(404, json=error),
+            ],
+        )
+        model = _classifier(recorder, fit_mode="fit_with_cache")
+        model.fit(X_COMPLETE, Y)
+        model.predict_proba(X_COMPLETE.iloc[:2])
+        model.predict_proba(X_COMPLETE.iloc[:2])
+        model.predict_proba(X_COMPLETE.iloc[:2])
+
+        _, evicted, refit, reused = recorder.bodies()
+        assert evicted["context"] == {"model_id": "mid"}
+        assert "X_train" in refit and "context" not in refit
+        assert reused["context"] == {"model_id": "mid"}
+
+    def test_eviction_in_thinking_mode_is_raised(self):
+        """A thinking fit takes minutes, so it is never started again unasked."""
+        recorder = Recorder(model_id=MID, statuses=[200, 404])
+        model = _classifier(recorder, thinking_mode=True)
         model.fit(X_COMPLETE, Y)
         model.predict_proba(X_COMPLETE.iloc[:2])
 
         with pytest.raises(httpx.HTTPStatusError):
             model.predict_proba(X_COMPLETE.iloc[:2])
         assert len(recorder.requests) == 2
+
+    def test_another_404_is_raised(self):
+        recorder = Recorder(
+            answers=[
+                httpx.Response(
+                    200, json={"prediction": [[0.4, 0.6]] * 2, "model_id": "mid"}
+                ),
+                httpx.Response(404, json={"error_code": "NOT_FOUND"}),
+            ],
+        )
+        model = _classifier(recorder, fit_mode="fit_with_cache")
+        model.fit(X_COMPLETE, Y)
+        model.predict_proba(X_COMPLETE.iloc[:2])
+
+        with pytest.raises(httpx.HTTPStatusError):
+            model.predict_proba(X_COMPLETE.iloc[:2])
+        assert len(recorder.requests) == 2
+
+    def test_eviction_of_a_constructor_model_id_is_raised(self):
+        """Without a fit there is no training data to send again."""
+        recorder = Recorder(statuses=[404])
+        model = _classifier(recorder, model_id="abc")
+
+        with pytest.raises(httpx.HTTPStatusError):
+            model.predict_proba(X_COMPLETE.iloc[:2])
+        assert len(recorder.requests) == 1
+
+    def test_a_second_eviction_in_a_row_is_raised(self):
+        """The resend fits anew, so a 404 to it is not an eviction to retry."""
+        recorder = Recorder(model_id="mid", statuses=[200, 404, 404])
+        model = _classifier(recorder, fit_mode="fit_with_cache")
+        model.fit(X_COMPLETE, Y)
+        model.predict_proba(X_COMPLETE.iloc[:2])
+
+        with pytest.raises(httpx.HTTPStatusError):
+            model.predict_proba(X_COMPLETE.iloc[:2])
+        assert len(recorder.requests) == 3
 
     def test_constructor_model_id_still_skips_fit(self):
         recorder = Recorder()
@@ -676,6 +750,22 @@ class TestAsyncJobs:
         assert "X_train" not in body
         assert submit.headers["x-tabpfn-model-id"] == MID
         assert poll.headers["x-tabpfn-model-id"] == MID
+
+    def test_eviction_submits_the_training_data_again(self, clock):
+        recorder = Recorder(model_id=MID, answers=[_accepted()])
+        model = _classifier(recorder, fit_mode="fit_with_cache", use_async=True)
+        model.fit(X_COMPLETE, Y)
+        model.predict_proba(X_COMPLETE.iloc[:2])
+
+        evicted = httpx.Response(404, json={"error_code": "MODEL_NOT_CACHED"})
+        recorder.answers.extend([_accepted(), evicted, _accepted()])
+        model.predict_proba(X_COMPLETE.iloc[:2])
+
+        _, _, submit, _, resubmit, _ = recorder.requests
+        assert json.loads(submit.content)["context"] == {"model_id": MID}
+        body = json.loads(resubmit.content)
+        assert "X_train" in body and "context" not in body
+        assert "x-tabpfn-model-id" not in resubmit.headers
 
     def test_extra_headers_cannot_override_routing(self, clock):
         recorder = Recorder(answers=[_accepted()])

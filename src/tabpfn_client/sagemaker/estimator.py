@@ -11,6 +11,7 @@ to the endpoint on the next `predict*` call, where the actual fit runs.
 
 from __future__ import annotations
 
+import inspect
 import json
 import time
 import uuid
@@ -22,7 +23,12 @@ from sklearn.base import BaseEstimator, ClassifierMixin, RegressorMixin
 from sklearn.utils.validation import check_is_fitted
 
 from tabpfn_client.constants import MIN_TRAIN_ROWS
-from tabpfn_client.utils import row_weight_fields, row_weights_frame
+from tabpfn_client.models import FitModeLiteral
+from tabpfn_client.utils import (
+    row_weight_fields,
+    row_weights_frame,
+    warn_use_kv_cache,
+)
 
 try:
     import boto3  # type: ignore[import-untyped]
@@ -33,6 +39,9 @@ _BOTO3_AVAILABLE = boto3 is not None
 
 
 ThinkingEffort = Literal["medium", "high"]
+
+# Bump when a change to the estimator's attributes can't load an older state.
+_STATE_VERSION = 1
 
 
 def _require_boto3() -> None:
@@ -84,6 +93,7 @@ class _SagemakerBase(BaseEstimator):
         async_poll_interval_s: float = 2.0,
         async_timeout_s: float = 60 * 60,
         invocation_timeout_s: Optional[int] = None,
+        fit_mode: Optional[FitModeLiteral] = None,
     ):
         self.endpoint_name = endpoint_name
         self.region_name = region_name
@@ -114,6 +124,7 @@ class _SagemakerBase(BaseEstimator):
         # raise it for long-running requests. Distinct from `async_timeout_s`,
         # which only bounds how long the client polls for the result.
         self.invocation_timeout_s = invocation_timeout_s
+        self.fit_mode = fit_mode
 
     @property
     def _thinking_active(self) -> bool:
@@ -122,7 +133,11 @@ class _SagemakerBase(BaseEstimator):
     @property
     def _effective_use_kv_cache(self) -> bool:
         # Thinking implies caching: without it every predict redoes the fit.
-        return self.use_kv_cache or self._thinking_active
+        return (
+            self.fit_mode == "fit_with_cache"
+            or self.use_kv_cache
+            or self._thinking_active
+        )
 
     def _build_tabpfn_config(self) -> Dict[str, Any]:
         cfg: Dict[str, Any] = {
@@ -194,7 +209,27 @@ class _SagemakerBase(BaseEstimator):
         state = self.__dict__.copy()
         state.pop("_cached_client", None)
         state.pop("_cached_s3", None)
+        state["_state_version"] = _STATE_VERSION
         return state
+
+    def __setstate__(self, state: Dict[str, Any]) -> None:
+        """Restore a pickle, filling parameters an older version lacks with defaults."""
+        # A state pickled before versioning carries none; it loads as version 0.
+        version = state.get("_state_version", 0)
+        if version > _STATE_VERSION:
+            raise ValueError(
+                f"This estimator was saved by a newer tabpfn-client (state "
+                f"version {version}; this one reads up to {_STATE_VERSION}). "
+                "Upgrade tabpfn-client to load it."
+            )
+        defaults = {
+            p.name: p.default
+            for p in inspect.signature(_SagemakerBase.__init__).parameters.values()
+            if p.default is not p.empty
+        }
+        restored = {**defaults, **state}
+        restored.pop("_state_version", None)
+        super().__setstate__(restored)
 
     def fit(
         self,
@@ -222,6 +257,8 @@ class _SagemakerBase(BaseEstimator):
                 `y` has only one class.
             ValueError: If `sample_weight` or `label_reliability` is not valid,
                 or is given for a fit that the endpoint keeps.
+            ValueError: If `fit_mode="fit_preprocessors"` is combined with
+                `use_kv_cache` or thinking mode.
         """
         X_arr = X if isinstance(X, pd.DataFrame) else np.asarray(X)
         y_arr = y if isinstance(y, (pd.DataFrame, pd.Series)) else np.asarray(y)
@@ -234,6 +271,14 @@ class _SagemakerBase(BaseEstimator):
             raise ValueError(
                 f"Found {X_arr.shape[0]} sample(s) in the training set, but at least "
                 f"{MIN_TRAIN_ROWS} are required."
+            )
+        if self.fit_mode == "fit_preprocessors" and (
+            self.use_kv_cache or self._thinking_active
+        ):
+            raise ValueError(
+                "Conflicting settings: fit_mode='fit_preprocessors' cannot be "
+                "combined with use_kv_cache=True or thinking mode, which keep the "
+                "fit on the endpoint. Set fit_mode='fit_with_cache' or leave it unset."
             )
         classes = np.unique(y_arr) if self._TASK == "classification" else None
         # Only thinking needs 2 classes; refused here rather than after the first
@@ -250,8 +295,10 @@ class _SagemakerBase(BaseEstimator):
         if row_weights is not None and self._effective_use_kv_cache:
             raise ValueError(
                 "`sample_weight` and `label_reliability` are not supported for a fit "
-                "that the endpoint keeps: `use_kv_cache` or thinking mode."
+                "that the endpoint keeps: `use_kv_cache`, "
+                "`fit_mode='fit_with_cache'` or thinking mode."
             )
+        warn_use_kv_cache(self.use_kv_cache)
         self.X_train_ = X_arr
         self.y_train_ = y_arr
         self.row_weights_ = row_weights

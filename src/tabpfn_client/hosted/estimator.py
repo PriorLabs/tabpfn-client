@@ -51,13 +51,16 @@ working. The client only checks that it is a list of strings: the
 container checks the values and their order, and may accept values
 beyond `"preprocessing"`, `"text"` and `"thinking"`.
 
-`use_kv_cache=True` automates that round trip within one estimator: the
-first `predict*` after `fit()` ships the training data as usual, and
-every later one reuses the `model_id` the endpoint returned. Workloads
-that predict many times against a single fit — SHAP, permutation
+`fit_mode="fit_with_cache"` also automates that round trip within one
+estimator: the first `predict*` after `fit()` ships the training data as
+usual, and every later one reuses the `model_id` the endpoint returned.
+Workloads that predict many times against a single fit — SHAP, permutation
 importance, partial dependence — otherwise pay a full re-fit per call.
 The endpoint's cache is bounded, so a `model_id` can be evicted between
-predicts; that surfaces as an error and the estimator has to be re-fit.
+predicts; the estimator then ships the training data again, and the
+endpoint fits anew (outside thinking mode, whose fit takes minutes: there it
+surfaces as an error). `use_kv_cache=True` is a deprecated alias for
+`fit_mode="fit_with_cache"`.
 
 A request that sends `context.model_id` also sends it in the
 `X-TabPFN-Model-Id` header, so a load balancer can route it to the
@@ -85,7 +88,7 @@ requests with the same `X-TabPFN-Job-Id` header to the same replica.
 
 `thinking_mode=True`, or any `thinking_effort`, runs the fit in thinking mode
 on an endpoint that serves it. The fit takes minutes, so the estimator reuses
-the `model_id` the endpoint returns, as `use_kv_cache` does. Without
+the `model_id` the endpoint returns, as `fit_mode="fit_with_cache"` does. Without
 `use_async`, `predict*` sends the same request again while the endpoint
 answers that the fit still runs, or while the client times out waiting, until
 `async_timeout_s` passes. After a 202 that names the fit's `model_id`, the
@@ -120,6 +123,7 @@ from tabpfn_client.utils import (
     row_weight_fields,
     row_weights_frame,
     validate_group_columns,
+    warn_use_kv_cache,
 )
 
 
@@ -262,6 +266,19 @@ def _running_fit_id(response: httpx.Response) -> Optional[str]:
     except ValueError:
         return None
     return body.get("model_id") if isinstance(body, dict) else None
+
+
+def _model_not_held(response: httpx.Response) -> bool:
+    """Whether the endpoint answered that it no longer holds the requested `model_id`."""
+    if response.status_code != 404:
+        return False
+    try:
+        body = response.json()
+    except ValueError:
+        body = None
+    # Containers from before error codes answer a 404 without one.
+    code = body.get("error_code") if isinstance(body, dict) else None
+    return code in (None, "MODEL_NOT_CACHED")
 
 
 def _thinking_fields(
@@ -578,6 +595,7 @@ class _HostedBase(BaseEstimator):
                 "that the endpoint keeps: `use_kv_cache`, "
                 "`fit_mode='fit_with_cache'` or thinking mode."
             )
+        warn_use_kv_cache(self.use_kv_cache)
         self.X_train_ = X_arr
         self.y_train_ = y_arr
         self.row_weights_ = row_weights
@@ -600,7 +618,8 @@ class _HostedBase(BaseEstimator):
 
         Sends the cached or constructor `model_id` in place of the training
         data when applicable, and records a returned `model_id` on
-        `model_id_`.
+        `model_id_`. Ships the training data again when the endpoint has
+        evicted a kept fit.
 
         Raises:
             ValueError: If `tabpfn_systems` is not a list of strings, or a
@@ -659,7 +678,7 @@ class _HostedBase(BaseEstimator):
         # An earlier predict against this fit already left a model on the
         # endpoint; reuse it rather than re-sending data it still holds. A
         # thinking endpoint always keeps its fit.
-        reuse = self.use_kv_cache or thinking
+        reuse = self.fit_mode == "fit_with_cache" or self.use_kv_cache or thinking
         cached_id = getattr(self, "_cached_model_id", None) if reuse else None
         if cached_id is not None:
             request["context"] = {"model_id": cached_id}
@@ -683,6 +702,13 @@ class _HostedBase(BaseEstimator):
             resp = self._post_until_fitted(request, datasets)
         else:
             resp = self._post_with_retries(request, datasets, _routing_headers(request))
+        # Not in thinking mode: a fit there takes minutes, which a predict that
+        # misses the fit's replica on every call would pay each time.
+        evicted = cached_id is not None and not thinking and _model_not_held(resp)
+        if evicted and has_training_data:
+            # The endpoint evicted the kept fit; the training data is still here.
+            self._cached_model_id = None
+            return self._invoke(X_test, output_type, predict_params)
         resp.raise_for_status()
         payload = resp.json()
 
