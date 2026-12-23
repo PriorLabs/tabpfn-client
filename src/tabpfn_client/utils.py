@@ -3,6 +3,7 @@
 
 """Helpers for model version resolution and argument validation."""
 
+import warnings
 from collections.abc import Iterable
 from typing import Any
 
@@ -135,6 +136,24 @@ def row_weight_fields(row_weights: pd.DataFrame | None) -> dict[str, list[float]
     if row_weights is None:
         return {}
     return {str(name): row_weights[name].tolist() for name in row_weights.columns}
+
+
+def warn_use_kv_cache(use_kv_cache: bool) -> None:
+    """Warn that `use_kv_cache` is deprecated when it is set.
+
+    Args:
+        use_kv_cache: The estimator's `use_kv_cache` parameter.
+    """
+    if not use_kv_cache:
+        return
+    # FutureWarning, not DeprecationWarning: Python hides the latter outside
+    # `__main__`, and this is a user-facing parameter.
+    warnings.warn(
+        "`use_kv_cache` is deprecated and will be removed in a future release. "
+        'Use `fit_mode="fit_with_cache"`, which does the same.',
+        FutureWarning,
+        stacklevel=3,
+    )
 
 
 def validate_group_columns(

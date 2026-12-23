@@ -25,7 +25,11 @@ from sklearn.utils.validation import check_is_fitted
 
 from tabpfn_client.constants import MIN_TRAIN_ROWS
 from tabpfn_client.models import FitModeLiteral
-from tabpfn_client.utils import row_weight_fields, row_weights_frame
+from tabpfn_client.utils import (
+    row_weight_fields,
+    row_weights_frame,
+    warn_use_kv_cache,
+)
 
 
 ThinkingEffort = Literal["medium", "high"]
@@ -417,6 +421,7 @@ class _FoundryBase(BaseEstimator):
                 "that the endpoint keeps: `use_kv_cache`, "
                 "`fit_mode='fit_with_cache'` or thinking mode."
             )
+        warn_use_kv_cache(self.use_kv_cache)
         self.X_train_ = X_arr
         self.y_train_ = y_arr
         self.row_weights_ = row_weights

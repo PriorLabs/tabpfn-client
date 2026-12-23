@@ -375,7 +375,7 @@ Notes:
 
 - AWS credentials are resolved through the standard `boto3` credential chain (env vars, `~/.aws/credentials`, instance profile, SSO, etc.). Pass `boto_session=session` to use an explicit `boto3.Session`.
 - `fit()` does not call the endpoint — it stores `X_train` / `y_train` on the estimator. Training data is shipped with the next `predict*` call, which is where the actual fit runs on the endpoint. There is no separate training job.
-- `use_kv_cache=True` opts into the v3 KV-cache path on the server: the first `predict*` round-trip uploads training data and captures a `model_id`, and subsequent calls send only `X_test` and the id. Default to `True` when you'll call `predict*` more than once on the same training data; leave it off if every call uses a different training set (no reuse), since the cache becomes dead weight on the endpoint.
+- `fit_mode="fit_with_cache"` opts into the KV-cache path on the server: the first `predict*` round-trip uploads training data and captures a `model_id`, and subsequent calls send only `X_test` and the id. Use it when you'll call `predict*` more than once on the same training data; leave it off if every call uses a different training set (no reuse), since the cache becomes dead weight on the endpoint. `use_kv_cache=True` still does the same, but is deprecated.
 - Constructor kwargs mirror the public `tabpfn_client.TabPFNClassifier` / `TabPFNRegressor` so the same code is portable between the managed API and a SageMaker endpoint, modulo `endpoint_name` / `region_name`.
 
 Thinking mode is supported on SageMaker by passing the same `thinking_mode` / `thinking_effort` / `thinking_timeout_s` / `thinking_metric` kwargs:
@@ -389,7 +389,7 @@ clf = TabPFNClassifier(
 )
 ```
 
-The first `predict*` call after `fit()` runs the fit on the endpoint and can take from tens of seconds up to several minutes depending on `thinking_effort` and data size; the fitted model is cached on the endpoint and subsequent calls are fast. Caching is **required** when thinking is enabled (the client sets `use_kv_cache=True` automatically) — without it every prediction would redo the fit, which would exceed SageMaker's synchronous invoke window. Only `thinking_effort="medium"` is reliable within the real-time endpoint's ~60 s sync window for the *first* call; `"high"` may exceed it and is currently best-effort.
+The first `predict*` call after `fit()` runs the fit on the endpoint and can take from tens of seconds up to several minutes depending on `thinking_effort` and data size; the fitted model is cached on the endpoint and subsequent calls are fast. Caching is **required** when thinking is enabled (the client sets `fit_mode="fit_with_cache"` automatically) — without it every prediction would redo the fit, which would exceed SageMaker's synchronous invoke window. Only `thinking_effort="medium"` is reliable within the real-time endpoint's ~60 s sync window for the *first* call; `"high"` may exceed it and is currently best-effort.
 
 ## Azure AI Foundry
 
@@ -421,20 +421,20 @@ Notes:
 - `endpoint_url` is the full Foundry scoring URL, including the `/predict` path. The bearer key is sent as `Authorization: Bearer <api_key>`.
 - Requests are sent as `application/json`; the Foundry path does not use multipart, so all data travels JSON-encoded.
 
-Set `use_kv_cache=True` if you will call `predict*` more than once on the same training data. The first call ships `X_train` / `y_train` to the endpoint, runs the fit there, and gets back a `model_id`. The client caches that id, and every subsequent call sends only `X_test` plus the id — the server **skips the fit and runs inference only**. That makes follow-up calls dramatically faster on non-trivial training sets, and shrinks the wire payload from O(n_train + n_test) down to O(n_test):
+Set `fit_mode="fit_with_cache"` if you will call `predict*` more than once on the same training data. The first call ships `X_train` / `y_train` to the endpoint, runs the fit there, and gets back a `model_id`. The client caches that id, and every subsequent call sends only `X_test` plus the id — the server **skips the fit and runs inference only**. That makes follow-up calls dramatically faster on non-trivial training sets, and shrinks the wire payload from O(n_train + n_test) down to O(n_test):
 
 ```python
 clf = TabPFNClassifier(
     endpoint_url="https://<your-endpoint>.<region>.inference.ml.azure.com/predict",
     api_key="<your-foundry-bearer-token>",
-    use_kv_cache=True,
+    fit_mode="fit_with_cache",
 )
 clf.fit(X_train, y_train)
 clf.predict(X_test_a)  # first call: fit + predict on the endpoint
 clf.predict_proba(X_test_b)  # cache hit: predict only — much faster
 ```
 
-Leave `use_kv_cache=False` (the default) when each call uses a different training set; otherwise the cache is dead weight on the endpoint.
+Leave `fit_mode` unset when each call uses a different training set; otherwise the cache is dead weight on the endpoint. `use_kv_cache=True` still does the same as `fit_mode="fit_with_cache"`, but is deprecated.
 
 ## SAP AI Core
 
