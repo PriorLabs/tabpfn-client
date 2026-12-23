@@ -11,7 +11,7 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
-from sklearn.base import clone
+from sklearn.base import BaseEstimator, clone
 
 from tabpfn_client import foundry, hosted, sagemaker
 from tabpfn_client.sagemaker.estimator import _STATE_VERSION
@@ -60,7 +60,10 @@ def test_clone_does_not_warn(make):
     """`GridSearchCV` and `cross_validate` clone the estimator once per split."""
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        assert clone(make(use_kv_cache=True)).get_params()["use_kv_cache"] is True
+        cloned = clone(make(use_kv_cache=True))
+
+    assert isinstance(cloned, BaseEstimator)
+    assert cloned.get_params()["use_kv_cache"] is True
 
 
 @EACH
