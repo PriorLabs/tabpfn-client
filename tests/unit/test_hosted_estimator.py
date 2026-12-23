@@ -1383,3 +1383,56 @@ class TestRetries:
         assert params["auth"] is None
         assert params["max_retries"] == 0
         assert params["connect_timeout_s"] is None
+
+
+class TestPresets:
+    def test_unset_presets_are_not_sent(self):
+        recorder = Recorder(prediction=[0.1, 0.2])
+        model = _regressor(recorder)
+        model.fit(X_COMPLETE, Y)
+        model.predict(X_COMPLETE.iloc[:2])
+
+        assert "presets" not in recorder.json_body()["task_config"]["tabpfn_config"]
+
+    @pytest.mark.parametrize("presets", ["zero_inflated", ["zero_inflated"]])
+    def test_presets_are_sent_as_given(self, presets):
+        recorder = Recorder(prediction=[0.1, 0.2])
+        model = _regressor(recorder, presets=presets)
+        model.fit(X_COMPLETE, Y)
+        model.predict(X_COMPLETE.iloc[:2])
+
+        config = recorder.json_body()["task_config"]["tabpfn_config"]
+        assert config["presets"] == presets
+
+    def test_presets_ride_in_the_parquet_request_part(self):
+        recorder = Recorder(prediction=[0.1, 0.2])
+        model = _regressor(recorder, presets="zero_inflated", payload_format="parquet")
+        model.fit(X_COMPLETE, Y)
+        model.predict(X_COMPLETE.iloc[:2])
+
+        config, _ = recorder.multipart()
+        assert config["task_config"]["tabpfn_config"]["presets"] == "zero_inflated"
+
+    def test_presets_is_a_constructor_param(self):
+        model = TabPFNRegressor(endpoint_url=URL, presets="zero_inflated")
+
+        assert model.get_params()["presets"] == "zero_inflated"
+        assert clone(model).presets == "zero_inflated"
+
+    def test_a_refusal_from_an_endpoint_without_presets_surfaces(self):
+        recorder = Recorder(statuses=[422])
+        model = _regressor(recorder, presets="zero_inflated")
+        model.fit(X_COMPLETE, Y)
+
+        with pytest.raises(httpx.HTTPStatusError):
+            model.predict(X_COMPLETE.iloc[:2])
+
+
+def test_average_before_softmax_auto_is_sent():
+    recorder = Recorder()
+    model = _classifier(recorder, average_before_softmax="auto")
+    model.fit(X_COMPLETE, Y)
+    model.predict_proba(X_COMPLETE.iloc[:2])
+
+    config = recorder.json_body()["task_config"]["tabpfn_config"]
+    assert config["average_before_softmax"] == "auto"

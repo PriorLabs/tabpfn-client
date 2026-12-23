@@ -89,10 +89,40 @@ def test_the_parquet_payload_carries_the_weights_in_the_request_part() -> None:
 
 
 @pytest.mark.parametrize(
+    "kwargs", [{"use_kv_cache": True}, {"fit_mode": "fit_with_cache"}]
+)
+def test_hosted_sends_the_weights_with_the_fit_it_keeps(kwargs: Dict[str, Any]) -> None:
+    recorder = Recorder(model_id="0123456789abcdef0123456789abcdef")
+    model = hosted.TabPFNClassifier(
+        endpoint_url="https://example.test/predict", **kwargs
+    )
+    recorder.install(model)
+
+    model.fit(X, Y, **WEIGHTS)
+    model.predict_proba(X[:2])
+    model.predict_proba(X[:2])
+
+    first, second = recorder.bodies()
+    assert first["sample_weight"] == [1.0, 2.0, 3.0, 4.0]
+    assert first["label_reliability"] == [1.0, 0.5, 1.0, 0.0]
+    if kwargs.get("use_kv_cache"):
+        # The kept fit holds its weights; a predict against it sends none.
+        assert "context" in second
+        assert not {"sample_weight", "label_reliability"} & set(second)
+
+
+def test_hosted_refuses_the_weights_in_thinking_mode() -> None:
+    model = hosted.TabPFNClassifier(endpoint_url="u", thinking_mode=True)
+
+    with pytest.raises(ValueError, match="thinking mode"):
+        model.fit(X, Y, sample_weight=WEIGHTS["sample_weight"])
+
+    assert not hasattr(model, "X_train_")
+
+
+@pytest.mark.parametrize(
     "model",
     [
-        hosted.TabPFNClassifier(endpoint_url="u", use_kv_cache=True),
-        hosted.TabPFNClassifier(endpoint_url="u", fit_mode="fit_with_cache"),
         sagemaker.TabPFNClassifier(endpoint_name="ep", use_kv_cache=True),
         sagemaker.TabPFNClassifier(endpoint_name="ep", thinking_mode=True),
         foundry.TabPFNClassifier(endpoint_url="u", api_key="k", use_kv_cache=True),
